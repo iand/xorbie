@@ -698,7 +698,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			Notify:     b,
 		}, true
 	case *publish.StatePoolPublishFinished[K, N]:
-		// the state carries no due time and the pool has removed the publish, so the
+		// the state has no due time and the pool has removed the publish, so the
 		// pool must be advanced again to report when the remaining publishes are next due
 		b.pollAgain = true
 
@@ -716,6 +716,25 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 				Contacted:  st.Contacted,
 				Errors:     st.Errors,
 				QueryStats: st.QueryStats,
+			})
+			delete(b.notifiers, st.ActivityID)
+		}
+	case *publish.StatePoolPublishFailure:
+		b.pollAgain = true
+
+		b.logger.Warn("publish failed to start", slog.String("activityid", string(st.ActivityID)), logAttrError(st.Error))
+
+		if regionID, ok := b.children[st.ActivityID]; ok {
+			delete(b.children, st.ActivityID)
+			b.advanceRegion(ctx, now, regionID, &publish.EventRegionKeyDone{ChildID: st.ActivityID})
+			return nil, false
+		}
+
+		waiter, ok := b.notifiers[st.ActivityID]
+		if ok {
+			waiter.NotifyFinished(ctx, &EventPublishFinished[K, N]{
+				ActivityID: st.ActivityID,
+				Err:        st.Error,
 			})
 			delete(b.notifiers, st.ActivityID)
 		}

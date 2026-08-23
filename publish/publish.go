@@ -60,14 +60,22 @@ type StatePublishFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 // StatePublishIdle indicates that a [Publish] state machine has nothing to do. It is
 // emitted by a machine polled before it has been started. A machine that has finished does
 // not become idle: it reports [StatePublishFinished] on every later advance. A [Pool] never
-// observes this state, since it starts a publish as soon as it creates one.
+// observes this state, since it never polls a publish it has not yet started.
 type StatePublishIdle struct{}
+
+// StatePublishFailure indicates that a [Publish] state machine could not begin its operation.
+// Error carries the reason it could not start.
+type StatePublishFailure struct {
+	ActivityID coordt.ActivityID // the id of the publish operation that could not start
+	Error      error             // the error that prevented it from starting
+}
 
 func (*StatePublishFindCloser[K, N]) publishState()     {}
 func (*StatePublishStoreRecord[K, N, M]) publishState() {}
 func (*StatePublishWaiting) publishState()              {}
 func (*StatePublishFinished[K, N]) publishState()       {}
 func (*StatePublishIdle) publishState()                 {}
+func (*StatePublishFailure) publishState()              {}
 
 // PublishEvent is an event intended to advance the state of a [Publish] state machine.
 // An event flows into a machine and a state flows out of it.

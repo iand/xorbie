@@ -20,7 +20,7 @@ import (
 //
 // The state machine expects to be notified of the outcome of each store with the
 // [EventPublishStoreRecordSuccess] or [EventPublishStoreRecordFailure] events. A store
-// request carries no deadline, so a node that never responds leaves the operation
+// request has no deadline, so a node that never responds leaves the operation
 // outstanding indefinitely. While any node is outstanding and none is left to contact the
 // state machine emits [StatePublishWaiting].
 //
@@ -85,8 +85,8 @@ func DefaultStaticConfig() *StaticConfig {
 }
 
 // NewStatic creates a state machine that publishes msg to nodes, reporting progress under the
-// query id qid.
-func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coordt.ActivityID, msg M, nodes []N, cfg *StaticConfig) (*Static[K, N, M], error) {
+// activity id activityID.
+func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](activityID coordt.ActivityID, msg M, nodes []N, cfg *StaticConfig) (*Static[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultStaticConfig()
 	} else if err := cfg.Validate(); err != nil {
@@ -94,7 +94,7 @@ func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coordt
 	}
 
 	return &Static[K, N, M]{
-		activityID: qid,
+		activityID: activityID,
 		nodes:      nodes,
 		tracer:     cfg.Tracer,
 		msg:        msg,
@@ -170,7 +170,7 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 	}
 
 	if len(f.waiting) > 0 {
-		// a store record request carries no deadline, so there is no time at which
+		// a store record request has no deadline, so there is no time at which
 		// advancing this state machine would make progress on its own
 		return &StatePublishWaiting{}
 	}

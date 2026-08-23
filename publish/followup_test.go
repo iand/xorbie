@@ -9,22 +9,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/iand/xorbie/internal/tiny"
-	"github.com/iand/xorbie/query"
 )
 
 // newFollowUpTest creates a FollowUp state machine for the query id "test", running its query
-// in a pool built from qcfg and starting from seeds. A nil qcfg uses the default query pool
-// configuration.
-func newFollowUpTest(t *testing.T, qcfg *query.PoolConfig, seeds ...tiny.Node) *FollowUp[tiny.Key, tiny.Node, tiny.Message] {
+// from seeds. A nil cfg uses the default follow up configuration.
+func newFollowUpTest(t *testing.T, cfg *FollowUpConfig, seeds ...tiny.Node) *FollowUp[tiny.Key, tiny.Node, tiny.Message] {
 	t.Helper()
-	if qcfg == nil {
-		qcfg = query.DefaultPoolConfig()
+	if cfg == nil {
+		cfg = DefaultFollowUpConfig()
 	}
-	qp, err := query.NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), qcfg)
-	require.NoError(t, err)
 
 	msg := tiny.Message{Content: "store this"}
-	fu, err := NewFollowUp(testActivityID, qp, msg, seeds, DefaultFollowUpConfig())
+	fu, err := NewFollowUp(tiny.NewNode(0), testActivityID, msg, seeds, cfg)
 	require.NoError(t, err)
 	return fu
 }
@@ -102,19 +98,19 @@ func TestFollowUpFinishesWhenQueryFindsNoNodes(t *testing.T) {
 	require.Empty(t, st.Errors)
 }
 
-// TestFollowUpWaitsAtQueryPoolCapacity checks that a follow up publish whose query pool has
-// no capacity to spare reports the time at which the pool could next make progress.
-func TestFollowUpWaitsAtQueryPoolCapacity(t *testing.T) {
+// TestFollowUpWaitsAtQueryCapacity checks that a follow up publish whose query has no capacity
+// to spare reports the time at which the query could next make progress.
+func TestFollowUpWaitsAtQueryCapacity(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
 	// a single slot, which the publish's own query fills
-	qcfg := query.DefaultPoolConfig()
-	qcfg.Concurrency = 1
+	cfg := DefaultFollowUpConfig()
+	cfg.RequestConcurrency = 1
 
 	a := tiny.NewNode(4)
 
-	sm := newFollowUpTest(t, qcfg, a)
+	sm := newFollowUpTest(t, cfg, a)
 
 	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{
 		Target: tiny.Key(0b00000001),
@@ -124,7 +120,7 @@ func TestFollowUpWaitsAtQueryPoolCapacity(t *testing.T) {
 	state = sm.Advance(ctx, now, &EventPublishPoll{})
 	require.IsType(t, &StatePublishWaiting{}, state)
 	require.Equal(t, testActivityID, state.(*StatePublishWaiting).ActivityID)
-	require.Equal(t, now.Add(qcfg.RequestTimeout), state.(*StatePublishWaiting).NextDue)
+	require.Equal(t, now.Add(cfg.RequestTimeout), state.(*StatePublishWaiting).NextDue)
 }
 
 // TestFollowUpFinishesWhenQueryTimesOut checks that a follow up publish whose query runs out
@@ -133,15 +129,15 @@ func TestFollowUpFinishesWhenQueryTimesOut(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
-	qcfg := query.DefaultPoolConfig()
-	qcfg.Timeout = 3 * time.Minute
+	cfg := DefaultFollowUpConfig()
+	cfg.Timeout = 3 * time.Minute
 
 	// the request must outlive the query so the query is still waiting when its deadline passes
-	qcfg.RequestTimeout = time.Hour
+	cfg.RequestTimeout = time.Hour
 
 	a := tiny.NewNode(4)
 
-	sm := newFollowUpTest(t, qcfg, a)
+	sm := newFollowUpTest(t, cfg, a)
 
 	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{
 		Target: tiny.Key(0b00000001),
@@ -149,7 +145,7 @@ func TestFollowUpFinishesWhenQueryTimesOut(t *testing.T) {
 	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
 
 	// the node never replies, but the query has not run out of time yet
-	now = now.Add(qcfg.Timeout - time.Second)
+	now = now.Add(cfg.Timeout - time.Second)
 	state = sm.Advance(ctx, now, &EventPublishPoll{})
 	require.IsType(t, &StatePublishWaiting{}, state)
 

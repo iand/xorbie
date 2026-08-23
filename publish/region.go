@@ -103,8 +103,9 @@ func DefaultRegionPublishConfig() *RegionPublishConfig {
 
 // NewRegionPublish creates a state machine that publishes each key in keys with its
 // [RegionPublishConfig.Replication] closest nodes drawn from nodes, running at most
-// [RegionPublishConfig.MaxInFlight] per-key publishes at once and reporting under the region id qid.
-func NewRegionPublish[K kad.Key[K], N kad.NodeID[K]](qid coordt.ActivityID, keys []K, nodes []N, cfg *RegionPublishConfig) (*RegionPublish[K, N], error) {
+// [RegionPublishConfig.MaxInFlight] per-key publishes at once and reporting under the region id
+// regionID.
+func NewRegionPublish[K kad.Key[K], N kad.NodeID[K]](regionID coordt.ActivityID, keys []K, nodes []N, cfg *RegionPublishConfig) (*RegionPublish[K, N], error) {
 	if cfg == nil {
 		cfg = DefaultRegionPublishConfig()
 	} else if err := cfg.Validate(); err != nil {
@@ -112,7 +113,7 @@ func NewRegionPublish[K kad.Key[K], N kad.NodeID[K]](qid coordt.ActivityID, keys
 	}
 
 	return &RegionPublish[K, N]{
-		regionID:    qid,
+		regionID:    regionID,
 		keys:        keys,
 		nodes:       nodes,
 		r:           cfg.Replication,

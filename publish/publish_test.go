@@ -13,6 +13,7 @@ func TestPublishStateInterfaceConformance(t *testing.T) {
 		&StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{},
 		&StatePublishFindCloser[tiny.Key, tiny.Node]{},
 		&StatePublishFinished[tiny.Key, tiny.Node]{},
+		&StatePublishFailure{},
 	}
 	for _, st := range states {
 		st.publishState() // drives test coverage

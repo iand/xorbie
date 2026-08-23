@@ -34,6 +34,15 @@ type OptimisticConfig struct {
 	// could have been stopped. Raising it tightens the set threshold, so walks carry on for
 	// longer.
 	SetStrictness float64
+
+	// Timeout is the maximum time to allow for the walk.
+	Timeout time.Duration
+
+	// RequestConcurrency is the maximum number of concurrent requests the walk may have in flight.
+	RequestConcurrency int
+
+	// RequestTimeout is the timeout the walk uses for contacting a single node.
+	RequestTimeout time.Duration
 }
 
 // Validate checks the configuration options and returns an error if any have
@@ -64,6 +73,27 @@ func (c *OptimisticConfig) Validate() error {
 		return &coordt.ConfigurationError{
 			Component: "OptimisticConfig",
 			Err:       fmt.Errorf("set strictness must be greater than zero and less than one"),
+		}
+	}
+
+	if c.Timeout < 1 {
+		return &coordt.ConfigurationError{
+			Component: "OptimisticConfig",
+			Err:       fmt.Errorf("timeout must be greater than zero"),
+		}
+	}
+
+	if c.RequestConcurrency < 1 {
+		return &coordt.ConfigurationError{
+			Component: "OptimisticConfig",
+			Err:       fmt.Errorf("request concurrency must be greater than zero"),
+		}
+	}
+
+	if c.RequestTimeout < 1 {
+		return &coordt.ConfigurationError{
+			Component: "OptimisticConfig",
+			Err:       fmt.Errorf("request timeout must be greater than zero"),
 		}
 	}
 
@@ -98,9 +128,12 @@ func (c *OptimisticConfig) thresholds(networkSize int) (individual float64, set 
 func DefaultOptimisticConfig() *OptimisticConfig {
 	return &OptimisticConfig{
 		Tracer:              coordt.NoopTracer(),
-		ReplicationFactor:   20,  // MAGIC
-		IndividualCertainty: 0.9, // MAGIC
-		SetStrictness:       0.1, // MAGIC
+		ReplicationFactor:   20,              // MAGIC
+		IndividualCertainty: 0.9,             // MAGIC
+		SetStrictness:       0.1,             // MAGIC
+		Timeout:             5 * time.Minute, // MAGIC
+		RequestConcurrency:  3,               // MAGIC
+		RequestTimeout:      time.Minute,     // MAGIC
 	}
 }
 
@@ -137,10 +170,12 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// cfg is the configuration supplied to the Optimistic
 	cfg *OptimisticConfig
 
-	// queryPool is the pool in which the walk is run. It belongs to the publish pool that
-	// created this state machine and is shared with its siblings, so advancing it may produce
-	// work for another publish.
-	queryPool *query.Pool[K, N, M]
+	// self is the node id of the system the publish is running on
+	self N
+
+	// qry is the walk towards the target. It is nil before the operation starts and once the
+	// walk has finished or timed out.
+	qry *query.Query[K, N, M]
 
 	// msg is the message sent to each node to store the record
 	msg M
@@ -166,8 +201,8 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// seen records which nodes are already in found, keyed by the string form of the node
 	seen map[string]struct{}
 
-	// nextDue is the time the walk could next make progress, as reported by the query pool
-	// during the current call to Advance. It is recalculated on each call.
+	// nextDue is the time the walk could next make progress, as reported by the query during
+	// the current call to Advance. It is recalculated on each call.
 	nextDue time.Time
 
 	// queryStats holds the stats reported by the walk when it ended
@@ -197,8 +232,7 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 		Err  error
 	}
 
-	// tracer traces the execution of this state machine. It is supplied by the pool that
-	// created it, since the per-publish configuration carries no telemetry of its own.
+	// tracer traces the execution of this state machine.
 	tracer trace.Tracer
 }
 
@@ -210,12 +244,13 @@ type foundNode[N any] struct {
 }
 
 // NewOptimistic creates a state machine that publishes msg to nodes close to the target it is
-// started with, walking from seeds in pool and reporting progress under the query id qid.
+// started with, walking from seeds and reporting progress under the activity id activityID. self
+// is the node id of the system the publish runs on, excluded from the walk throughout.
 //
 // networkSize is the estimated number of nodes in the network, from which both distance
 // thresholds are derived, and must be greater than zero. A nil cfg uses
 // [DefaultOptimisticConfig], and a non-nil one is validated.
-func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coordt.ActivityID, pool *query.Pool[K, N, M], msg M, seeds []N, networkSize int, cfg *OptimisticConfig) (*Optimistic[K, N, M], error) {
+func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, activityID coordt.ActivityID, msg M, seeds []N, networkSize int, cfg *OptimisticConfig) (*Optimistic[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultOptimisticConfig()
 	} else if err := cfg.Validate(); err != nil {
@@ -235,9 +270,9 @@ func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid co
 	}
 
 	return &Optimistic[K, N, M]{
-		activityID:          qid,
+		activityID:          activityID,
 		cfg:                 cfg,
-		queryPool:           pool,
+		self:                self,
 		tracer:              cfg.Tracer,
 		msg:                 msg,
 		seeds:               seeds,
@@ -255,8 +290,8 @@ func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid co
 
 // Advance advances the state of the [Optimistic] [Publish] state machine.
 //
-// An event belonging to the walk is forwarded to the query pool. When the pool asks for a node to
-// be contacted, that instruction is returned rather than held back in favour of a store: the pool
+// An event belonging to the walk is forwarded to the query. When the query asks for a node to be
+// contacted, that instruction is returned rather than held back in favour of a store: the query
 // counts a node as contacted when it emits the instruction rather than when the request is sent,
 // so an instruction the caller never receives holds a request slot open until it times out. Only
 // when the walk has nothing to ask for does the state machine look for a node still to be asked to
@@ -268,23 +303,80 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		span.End()
 	}()
 
-	// the walk's due time is taken from the query pool as this call advances it
+	// the walk's due time is taken from the query as this call advances it
 	o.nextDue = time.Time{}
 
-	pev := o.handleEvent(ctx, ev)
+	var qev query.QueryEvent
+
+	switch ev := ev.(type) {
+	case *EventPublishStart[K, N]:
+		o.started = true
+		o.walking = true
+		o.target = ev.Target
+		o.discover(o.seeds)
+
+		iter := query.NewClosestNodesIter[K, N](ev.Target)
+
+		qryCfg := query.DefaultQueryConfig()
+		qryCfg.Concurrency = o.cfg.RequestConcurrency
+		qryCfg.RequestTimeout = o.cfg.RequestTimeout
+		qryCfg.Timeout = o.cfg.Timeout
+		qryCfg.Tracer = o.cfg.Tracer
+
+		qry, err := query.NewFindCloserQuery[K, N, M](o.self, o.activityID, ev.Target, iter, o.seeds, qryCfg)
+		if err != nil {
+			return &StatePublishFailure{
+				ActivityID: o.activityID,
+				Error:      fmt.Errorf("create find closer query: %w", err),
+			}
+		}
+		o.qry = qry
+		qev = &query.EventQueryPoll{}
+	case *EventPublishStop:
+		o.stopped = true
+		if o.qry != nil {
+			o.advanceQuery(ctx, now, &query.EventQueryCancel{})
+		}
+	case *EventPublishNodeResponse[K, N]:
+		o.discover(ev.CloserNodes)
+		if o.qry != nil {
+			qev = &query.EventQueryNodeResponse[K, N]{
+				NodeID:      ev.NodeID,
+				CloserNodes: ev.CloserNodes,
+			}
+		}
+	case *EventPublishNodeFailure[K, N]:
+		if o.qry != nil {
+			qev = &query.EventQueryNodeFailure[K, N]{
+				NodeID: ev.NodeID,
+				Error:  ev.Error,
+			}
+		}
+	case *EventPublishStoreRecordSuccess[K, N, M]:
+		delete(o.waiting, ev.NodeID.String())
+	case *EventPublishStoreRecordFailure[K, N, M]:
+		delete(o.waiting, ev.NodeID.String())
+		o.fail(ev.NodeID, ev.Error)
+	case *EventPublishPoll:
+		if o.qry != nil {
+			qev = &query.EventQueryPoll{}
+		}
+	default:
+		panic(fmt.Sprintf("unexpected event: %T", ev))
+	}
 
 	// What the event brought may have put the closest known nodes near enough that continuing
 	// the walk is not worth the requests. The walk is abandoned in favour of storing with them,
-	// which replaces whatever the event would otherwise have asked the query pool to do. Judging
-	// this before the pool is advanced is what keeps a request that has become pointless from
-	// being sent.
+	// which replaces whatever the event would otherwise have asked the walk to do. Judging this
+	// before the walk is advanced is what keeps a request that has become pointless from being
+	// sent.
 	if o.walking && !o.stopped && o.setThresholdMet() {
-		pev = &query.EventPoolStopQuery{ActivityID: o.activityID}
-		o.endWalk()
+		o.advanceQuery(ctx, now, &query.EventQueryCancel{})
+		qev = nil
 	}
 
-	if pev != nil {
-		if state, terminal := o.advancePool(ctx, now, pev); terminal {
+	if qev != nil {
+		if state, terminal := o.advanceQuery(ctx, now, qev); terminal {
 			return state
 		}
 	}
@@ -324,7 +416,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 	}
 
 	if len(o.waiting) > 0 || o.walking {
-		// a store record request carries no deadline, so the only time at which this state
+		// a store record request has no deadline, so the only time at which this state
 		// machine could make progress on its own is when a walk request times out
 		return &StatePublishWaiting{ActivityID: o.activityID, NextDue: o.nextDue}
 	}
@@ -341,105 +433,49 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 	return &StatePublishIdle{}
 }
 
-// handleEvent receives a [PublishEvent] and returns the corresponding query pool event
-// ([query.PoolEvent]). Some [PublishEvent] events don't map to a query pool event, in which
-// case this method handles that event and returns nil.
-func (o *Optimistic[K, N, M]) handleEvent(ctx context.Context, ev PublishEvent) (out query.PoolEvent) {
-	_, span := o.tracer.Start(ctx, "Optimistic.handleEvent", trace.WithAttributes(coordt.AttrInEvent(ev)))
+func (o *Optimistic[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) (out PublishState, term bool) {
+	ctx, span := o.tracer.Start(ctx, "Optimistic.advanceQuery", trace.WithAttributes(coordt.AttrInEvent(qev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
 	}()
 
-	switch ev := ev.(type) {
-	case *EventPublishStart[K, N]:
-		o.started = true
-		o.walking = true
-		o.target = ev.Target
-		o.discover(o.seeds)
-
-		return &query.EventPoolAddFindCloserQuery[K, N]{
-			ActivityID: o.activityID,
-			Target:     ev.Target,
-			Seed:       o.seeds,
-		}
-	case *EventPublishStop:
-		o.stopped = true
-		if !o.walking {
-			return nil
-		}
-
-		return &query.EventPoolStopQuery{ActivityID: o.activityID}
-	case *EventPublishNodeResponse[K, N]:
-		o.discover(ev.CloserNodes)
-
-		return &query.EventPoolNodeResponse[K, N]{
-			ActivityID:  o.activityID,
-			NodeID:      ev.NodeID,
-			CloserNodes: ev.CloserNodes,
-		}
-	case *EventPublishNodeFailure[K, N]:
-		return &query.EventPoolNodeFailure[K, N]{
-			ActivityID: o.activityID,
-			NodeID:     ev.NodeID,
-			Error:      ev.Error,
-		}
-	case *EventPublishStoreRecordSuccess[K, N, M]:
-		delete(o.waiting, ev.NodeID.String())
-	case *EventPublishStoreRecordFailure[K, N, M]:
-		delete(o.waiting, ev.NodeID.String())
-		o.fail(ev.NodeID, ev.Error)
-	case *EventPublishPoll:
-		// ignore, nothing to do
-		return &query.EventPoolPoll{}
-	default:
-		panic(fmt.Sprintf("unexpected event: %T", ev))
-	}
-
-	return nil
-}
-
-// advancePool advances the query pool with the event returned by [Optimistic.handleEvent] and
-// translates the state it reports into a [PublishState]. The boolean reports whether that
-// state is one the caller should return; when it is false the returned state is nil.
-//
-// A pool that reports it is waiting is not terminal here, since a node may be waiting to be asked
-// to store the record while the walk is still in progress.
-func (o *Optimistic[K, N, M]) advancePool(ctx context.Context, now time.Time, ev query.PoolEvent) (out PublishState, term bool) {
-	ctx, span := o.tracer.Start(ctx, "Optimistic.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
-	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
-		span.End()
-	}()
-
-	state := o.queryPool.Advance(ctx, now, ev)
+	state := o.qry.Advance(ctx, now, qev)
 	switch st := state.(type) {
-	case *query.StatePoolFindCloser[K, N]:
+	case *query.StateQueryFindCloser[K, N]:
 		return &StatePublishFindCloser[K, N]{
-			ActivityID: st.ActivityID,
+			ActivityID: o.activityID,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
 		}, true
-	case *query.StatePoolWaitingAtCapacity:
+	case *query.StateQueryWaitingAtCapacity:
+		if now.After(st.Deadline) {
+			o.endQuery(st.Stats)
+			break
+		}
 		// the walk cannot be advanced, but a store may still be outstanding, so the time it
 		// could next be advanced is kept for the caller rather than returned here
-		o.nextDue = st.NextDue
-	case *query.StatePoolWaitingWithCapacity:
-		o.nextDue = st.NextDue
-	case *query.StatePoolQueryFinished[K, N]:
-		o.queryStats = st.Stats
+		o.nextDue = earlier(st.NextDue, st.Deadline)
+	case *query.StateQueryWaitingWithCapacity:
+		if now.After(st.Deadline) {
+			o.endQuery(st.Stats)
+			break
+		}
+		o.nextDue = earlier(st.NextDue, st.Deadline)
+	case *query.StateQueryFinished[K, N]:
 		o.discover(st.ClosestNodes)
-		o.endWalk()
-	case *query.StatePoolQueryTimeout:
-		o.queryStats = st.Stats
-		o.endWalk()
-	case *query.StatePoolIdle:
-		// nothing to do
+		o.endQuery(st.Stats)
 	default:
-		panic(fmt.Sprintf("unexpected pool state: %T", st))
+		panic(fmt.Sprintf("unexpected query state: %T", st))
 	}
 
 	return nil, false
+}
+
+func (o *Optimistic[K, N, M]) endQuery(stats query.QueryStats) {
+	o.queryStats = stats
+	o.qry = nil
+	o.endWalk()
 }
 
 // discover records the nodes as having been found by the walk, queueing a store for any that

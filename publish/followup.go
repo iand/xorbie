@@ -15,10 +15,9 @@ import (
 // The FollowUp state machine publishes a record in two phases, finding the nodes closest to
 // a target key and then following up by storing the record with each of them.
 //
-// The first phase is a find closer nodes query, run in the query pool the state machine is
-// given rather than one of its own. The state machine emits [StatePublishFindCloser] to
-// ask for a node to be contacted, and expects the outcome as an [EventPublishNodeResponse]
-// or [EventPublishNodeFailure] event.
+// The first phase is a find closer nodes query the state machine creates and runs itself. The
+// state machine emits [StatePublishFindCloser] to ask for a node to be contacted, and expects
+// the outcome as an [EventPublishNodeResponse] or [EventPublishNodeFailure] event.
 //
 // When that query finishes, every node it settled on becomes an outstanding piece of work
 // for the second phase, and the state machine emits [StatePublishStoreRecord] to ask for
@@ -27,7 +26,7 @@ import (
 //
 // The state machine expects to be notified of the outcome of each store with the
 // [EventPublishStoreRecordSuccess] or [EventPublishStoreRecordFailure] events. A store
-// request carries no deadline, so a node that never responds leaves the operation
+// request has no deadline, so a node that never responds leaves the operation
 // outstanding indefinitely. While the state machine is waiting in either phase, and has
 // nothing it can hand out, it emits [StatePublishWaiting].
 //
@@ -43,10 +42,15 @@ type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// activityID is the unique id of this publish operation
 	activityID coordt.ActivityID
 
-	// queryPool is the pool in which the find closer nodes query is run. It belongs to the
-	// publish pool that created this state machine and is shared with its siblings, so
-	// advancing it may produce work for another publish.
-	queryPool *query.Pool[K, N, M]
+	// self is the node id of the system the publish is running on
+	self N
+
+	// cfg is a copy of the configuration supplied to the FollowUp
+	cfg FollowUpConfig
+
+	// qry is the find closer nodes query run in the first phase. It is nil before the operation
+	// starts and once the query has finished or timed out.
+	qry *query.Query[K, N, M]
 
 	// msg is the message sent to each node to store the record
 	msg M
@@ -75,15 +79,21 @@ type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 		Node N
 		Err  error
 	}
-
-	// tracer traces the execution of this state machine.
-	tracer trace.Tracer
 }
 
 // FollowUpConfig specifies the configuration for a [FollowUp].
 type FollowUpConfig struct {
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
+
+	// Timeout is the maximum time to allow for the find closer nodes query.
+	Timeout time.Duration
+
+	// RequestConcurrency is the maximum number of concurrent requests the query may have in flight.
+	RequestConcurrency int
+
+	// RequestTimeout is the timeout the query uses for contacting a single node.
+	RequestTimeout time.Duration
 }
 
 // Validate checks the configuration options and returns an error if any have invalid values.
@@ -94,6 +104,24 @@ func (cfg *FollowUpConfig) Validate() error {
 			Err:       fmt.Errorf("tracer must not be nil"),
 		}
 	}
+	if cfg.Timeout < 1 {
+		return &coordt.ConfigurationError{
+			Component: "FollowUpConfig",
+			Err:       fmt.Errorf("timeout must be greater than zero"),
+		}
+	}
+	if cfg.RequestConcurrency < 1 {
+		return &coordt.ConfigurationError{
+			Component: "FollowUpConfig",
+			Err:       fmt.Errorf("request concurrency must be greater than zero"),
+		}
+	}
+	if cfg.RequestTimeout < 1 {
+		return &coordt.ConfigurationError{
+			Component: "FollowUpConfig",
+			Err:       fmt.Errorf("request timeout must be greater than zero"),
+		}
+	}
 	return nil
 }
 
@@ -101,13 +129,18 @@ func (cfg *FollowUpConfig) Validate() error {
 // Options may be overridden before passing to [NewFollowUp].
 func DefaultFollowUpConfig() *FollowUpConfig {
 	return &FollowUpConfig{
-		Tracer: coordt.NoopTracer(),
+		Tracer:             coordt.NoopTracer(),
+		Timeout:            5 * time.Minute, // MAGIC
+		RequestConcurrency: 3,               // MAGIC
+		RequestTimeout:     time.Minute,     // MAGIC
 	}
 }
 
 // NewFollowUp creates a state machine that publishes msg to the nodes closest to the target
-// it is started with, querying from seeds in pool and reporting progress under the query id qid.
-func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coordt.ActivityID, pool *query.Pool[K, N, M], msg M, seeds []N, cfg *FollowUpConfig) (*FollowUp[K, N, M], error) {
+// it is started with, querying from seeds and reporting progress under the activity id
+// activityID. self is the node id of the system the publish runs on, excluded from the query
+// throughout.
+func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, activityID coordt.ActivityID, msg M, seeds []N, cfg *FollowUpConfig) (*FollowUp[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultFollowUpConfig()
 	} else if err := cfg.Validate(); err != nil {
@@ -115,9 +148,9 @@ func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coor
 	}
 
 	return &FollowUp[K, N, M]{
-		activityID: qid,
-		queryPool:  pool,
-		tracer:     cfg.Tracer,
+		activityID: activityID,
+		self:       self,
+		cfg:        *cfg,
 		msg:        msg,
 		seeds:      seeds,
 		todo:       map[string]N{},
@@ -132,37 +165,91 @@ func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](qid coor
 
 // Advance advances the state of the [FollowUp] [Publish] state machine.
 //
-// An event belonging to the first phase is forwarded to the query pool, and whatever that
-// pool reports is returned. Otherwise the state machine looks for a node still to be asked
-// to store the record and emits that instruction, falling back to reporting that it is
-// waiting or that it has finished.
+// An event belonging to the first phase is forwarded to the query, and whatever that query
+// reports is returned. Otherwise the state machine looks for a node still to be asked to store
+// the record and emits that instruction, falling back to reporting that it is waiting or that
+// it has finished.
 func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev PublishEvent) (out PublishState) {
-	ctx, span := f.tracer.Start(ctx, "FollowUp.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
 	}()
 
-	pev := f.handleEvent(ctx, ev)
-	if pev != nil {
-		if state, terminal := f.advancePool(ctx, now, pev); terminal {
+	switch ev := ev.(type) {
+	case *EventPublishStart[K, N]:
+		iter := query.NewClosestNodesIter[K, N](ev.Target)
+
+		qryCfg := query.DefaultQueryConfig()
+		qryCfg.Concurrency = f.cfg.RequestConcurrency
+		qryCfg.RequestTimeout = f.cfg.RequestTimeout
+		qryCfg.Timeout = f.cfg.Timeout
+		qryCfg.Tracer = f.cfg.Tracer
+
+		qry, err := query.NewFindCloserQuery[K, N, M](f.self, f.activityID, ev.Target, iter, f.seeds, qryCfg)
+		if err != nil {
+			return &StatePublishFailure{
+				ActivityID: f.activityID,
+				Error:      fmt.Errorf("create find closer query: %w", err),
+			}
+		}
+		f.qry = qry
+
+		if state, term := f.advanceQuery(ctx, now, &query.EventQueryPoll{}); term {
 			return state
 		}
+	case *EventPublishNodeResponse[K, N]:
+		if f.qry != nil {
+			if state, term := f.advanceQuery(ctx, now, &query.EventQueryNodeResponse[K, N]{
+				NodeID:      ev.NodeID,
+				CloserNodes: ev.CloserNodes,
+			}); term {
+				return state
+			}
+		}
+	case *EventPublishNodeFailure[K, N]:
+		if f.qry != nil {
+			if state, term := f.advanceQuery(ctx, now, &query.EventQueryNodeFailure[K, N]{
+				NodeID: ev.NodeID,
+				Error:  ev.Error,
+			}); term {
+				return state
+			}
+		}
+	case *EventPublishStoreRecordSuccess[K, N, M]:
+		delete(f.waiting, ev.NodeID.String())
+		f.success[ev.NodeID.String()] = ev.NodeID
+	case *EventPublishStoreRecordFailure[K, N, M]:
+		delete(f.waiting, ev.NodeID.String())
+		f.failed[ev.NodeID.String()] = struct {
+			Node N
+			Err  error
+		}{Node: ev.NodeID, Err: ev.Error}
+	case *EventPublishStop:
+		f.qry = nil
+	case *EventPublishPoll:
+		if f.qry != nil {
+			if state, term := f.advanceQuery(ctx, now, &query.EventQueryPoll{}); term {
+				return state
+			}
+		}
+	default:
+		panic(fmt.Sprintf("unexpected event: %T", ev))
 	}
 
 	_, isStopEvent := ev.(*EventPublishStop)
 	if isStopEvent {
-		for _, n := range f.todo {
-			delete(f.todo, n.String())
-			f.failed[n.String()] = struct {
+		for k, n := range f.todo {
+			delete(f.todo, k)
+			f.failed[k] = struct {
 				Node N
 				Err  error
 			}{Node: n, Err: fmt.Errorf("cancelled")}
 		}
 
-		for _, n := range f.waiting {
-			delete(f.waiting, n.String())
-			f.failed[n.String()] = struct {
+		for k, n := range f.waiting {
+			delete(f.waiting, k)
+			f.failed[k] = struct {
 				Node N
 				Err  error
 			}{Node: n, Err: fmt.Errorf("cancelled")}
@@ -180,9 +267,9 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 	}
 
 	if len(f.waiting) > 0 {
-		// a store record request carries no deadline, so there is no time at which
+		// a store record request has no deadline, so there is no time at which
 		// advancing this state machine would make progress on its own
-		return &StatePublishWaiting{}
+		return &StatePublishWaiting{ActivityID: f.activityID}
 	}
 
 	if isStopEvent || (len(f.todo) == 0 && len(f.closest) != 0) {
@@ -197,135 +284,68 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 	return &StatePublishIdle{}
 }
 
-// handleEvent receives a [PublishEvent] and returns the corresponding query
-// pool event ([query.PoolEvent]). Some [PublishEvent] events don't map to
-// a query pool event, in which case this method handles that event and returns
-// nil.
-func (f *FollowUp[K, N, M]) handleEvent(ctx context.Context, ev PublishEvent) (out query.PoolEvent) {
-	_, span := f.tracer.Start(ctx, "FollowUp.handleEvent", trace.WithAttributes(coordt.AttrInEvent(ev)))
+func (f *FollowUp[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) (out PublishState, term bool) {
+	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.advanceQuery", trace.WithAttributes(coordt.AttrInEvent(qev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
 	}()
 
-	switch ev := ev.(type) {
-	case *EventPublishStart[K, N]:
-		return &query.EventPoolAddFindCloserQuery[K, N]{
-			ActivityID: f.activityID,
-			Target:     ev.Target,
-			Seed:       f.seeds,
-		}
-	case *EventPublishStop:
-		if f.isQueryDone() {
-			return nil
-		}
-
-		return &query.EventPoolStopQuery{
-			ActivityID: f.activityID,
-		}
-	case *EventPublishNodeResponse[K, N]:
-		return &query.EventPoolNodeResponse[K, N]{
-			ActivityID:  f.activityID,
-			NodeID:      ev.NodeID,
-			CloserNodes: ev.CloserNodes,
-		}
-	case *EventPublishNodeFailure[K, N]:
-		return &query.EventPoolNodeFailure[K, N]{
-			ActivityID: f.activityID,
-			NodeID:     ev.NodeID,
-			Error:      ev.Error,
-		}
-	case *EventPublishStoreRecordSuccess[K, N, M]:
-		delete(f.waiting, ev.NodeID.String())
-		f.success[ev.NodeID.String()] = ev.NodeID
-	case *EventPublishStoreRecordFailure[K, N, M]:
-		delete(f.waiting, ev.NodeID.String())
-		f.failed[ev.NodeID.String()] = struct {
-			Node N
-			Err  error
-		}{Node: ev.NodeID, Err: ev.Error}
-	case *EventPublishPoll:
-		// ignore, nothing to do
-		return &query.EventPoolPoll{}
-	default:
-		panic(fmt.Sprintf("unexpected event: %T", ev))
-	}
-
-	return nil
-}
-
-// advancePool advances the query pool with the event returned by [FollowUp.handleEvent] and
-// translates the state it reports into a [PublishState]. The boolean reports whether that
-// state is one the caller should return; when it is false the returned state is nil.
-func (f *FollowUp[K, N, M]) advancePool(ctx context.Context, now time.Time, ev query.PoolEvent) (out PublishState, term bool) {
-	ctx, span := f.tracer.Start(ctx, "FollowUp.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
-	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
-		span.End()
-	}()
-
-	state := f.queryPool.Advance(ctx, now, ev)
+	state := f.qry.Advance(ctx, now, qev)
 	switch st := state.(type) {
-	case *query.StatePoolFindCloser[K, N]:
+	case *query.StateQueryFindCloser[K, N]:
 		return &StatePublishFindCloser[K, N]{
-			ActivityID: st.ActivityID,
+			ActivityID: f.activityID,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
 		}, true
-	case *query.StatePoolWaitingAtCapacity:
+	case *query.StateQueryWaitingAtCapacity:
+		if now.After(st.Deadline) {
+			f.queryStats = st.Stats
+			f.qry = nil
+			return f.emptyFinished(), true
+		}
 		return &StatePublishWaiting{
 			ActivityID: f.activityID,
-			NextDue:    st.NextDue,
+			NextDue:    earlier(st.NextDue, st.Deadline),
 		}, true
-	case *query.StatePoolWaitingWithCapacity:
+	case *query.StateQueryWaitingWithCapacity:
+		if now.After(st.Deadline) {
+			f.queryStats = st.Stats
+			f.qry = nil
+			return f.emptyFinished(), true
+		}
 		return &StatePublishWaiting{
 			ActivityID: f.activityID,
-			NextDue:    st.NextDue,
+			NextDue:    earlier(st.NextDue, st.Deadline),
 		}, true
-	case *query.StatePoolQueryFinished[K, N]:
+	case *query.StateQueryFinished[K, N]:
 		f.queryStats = st.Stats
+		f.qry = nil
 
 		if len(st.ClosestNodes) == 0 {
-			return &StatePublishFinished[K, N]{
-				ActivityID: f.activityID,
-				Contacted:  make([]N, 0),
-				Errors: map[string]struct {
-					Node N
-					Err  error
-				}{},
-				QueryStats: f.queryStats,
-			}, true
+			return f.emptyFinished(), true
 		}
 
 		f.closest = st.ClosestNodes
-
 		for _, n := range st.ClosestNodes {
 			f.todo[n.String()] = n
 		}
 
-	case *query.StatePoolQueryTimeout:
-		f.queryStats = st.Stats
-
-		return &StatePublishFinished[K, N]{
-			ActivityID: f.activityID,
-			Contacted:  make([]N, 0),
-			Errors: map[string]struct {
-				Node N
-				Err  error
-			}{},
-			QueryStats: f.queryStats,
-		}, true
-	case *query.StatePoolIdle:
-		// nothing to do
+		return nil, false
 	default:
-		panic(fmt.Sprintf("unexpected pool state: %T", st))
+		panic(fmt.Sprintf("unexpected query state: %T", st))
 	}
-
-	return nil, false
 }
 
-// isQueryDone returns true if the DHT walk/ query phase has finished.
-// This is indicated by the fact that the [FollowUp.closest] slice is filled.
-func (f *FollowUp[K, N, M]) isQueryDone() bool {
-	return len(f.closest) != 0
+func (f *FollowUp[K, N, M]) emptyFinished() *StatePublishFinished[K, N] {
+	return &StatePublishFinished[K, N]{
+		ActivityID: f.activityID,
+		Contacted:  make([]N, 0),
+		Errors: map[string]struct {
+			Node N
+			Err  error
+		}{},
+		QueryStats: f.queryStats,
+	}
 }

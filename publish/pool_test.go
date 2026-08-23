@@ -22,9 +22,15 @@ func TestPoolConfigValidate(t *testing.T) {
 		require.NoError(t, cfg.Validate())
 	})
 
-	t.Run("query pool config is not nil", func(t *testing.T) {
+	t.Run("concurrency is positive", func(t *testing.T) {
 		cfg := DefaultPoolConfig()
-		cfg.pCfg = nil
+		cfg.Concurrency = 0
+		require.Error(t, cfg.Validate())
+	})
+
+	t.Run("follow up config is not nil", func(t *testing.T) {
+		cfg := DefaultPoolConfig()
+		cfg.FollowUp = nil
 		require.Error(t, cfg.Validate())
 	})
 
@@ -199,7 +205,7 @@ func TestPoolFollowUpLifecycle(t *testing.T) {
 	state = p.Advance(ctx, epoch, &EventPoolPoll{})
 	require.IsType(t, &StatePoolIdle{}, state)
 
-	require.Nil(t, p.bcs[activityID]) // should have been removed
+	require.Nil(t, p.pubIndex[activityID]) // should have been removed
 }
 
 // TestPoolStopsNamedPublish checks that the pool delivers a stop to the publish the event
@@ -228,10 +234,189 @@ func TestPoolStopsNamedPublish(t *testing.T) {
 	require.True(t, ok, "state is %T", state)
 	require.Equal(t, activityID, st.ActivityID)
 
-	require.Nil(t, p.bcs[activityID]) // should have been removed
+	require.Nil(t, p.pubIndex[activityID]) // should have been removed
 
 	state = p.Advance(ctx, epoch, &EventPoolPoll{})
 	require.IsType(t, &StatePoolIdle{}, state)
+}
+
+// TestPoolHoldsPublishesAtConcurrency checks that a publish started while the pool is at its
+// concurrency limit is held until a running publish finishes, then started in turn.
+func TestPoolHoldsPublishesAtConcurrency(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 1
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	msg := tiny.Message{Content: "store this"}
+	target := tiny.Key(0b00000001)
+
+	first := coordt.ActivityID("first")
+	second := coordt.ActivityID("second")
+
+	nodeA := tiny.NewNode(0b00000100)
+	nodeB := tiny.NewNode(0b00000110)
+
+	// the first publish starts and asks to store with its only node, filling the single slot
+	state := p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: first,
+		Target:     target,
+		Message:    msg,
+		Nodes:      []tiny.Node{nodeA},
+	})
+	srState, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, first, srState.ActivityID)
+
+	// the second publish is held: with the slot full the pool has nothing to hand out
+	state = p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: second,
+		Target:     target,
+		Message:    msg,
+		Nodes:      []tiny.Node{nodeB},
+	})
+	require.IsType(t, &StatePoolWaiting{}, state)
+
+	// polling does not start the held publish while the first is still running
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaiting{}, state)
+
+	// the first publish's store lands, so it finishes and frees the slot
+	state = p.Advance(ctx, epoch, &EventPoolStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: first,
+		NodeID:     nodeA,
+		Request:    msg,
+	})
+	fnState, ok := state.(*StatePoolPublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, first, fnState.ActivityID)
+
+	// with the slot free the held publish is started and asks to store with its own node
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	srState, ok = state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, second, srState.ActivityID)
+	require.Equal(t, nodeB, srState.NodeID)
+}
+
+// TestPoolReportsFailureToStartPublish checks that a start the pool cannot turn into a running
+// publish is reported as a failure rather than being dropped, so a waiter is not left hanging.
+func TestPoolReportsFailureToStartPublish(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	activityID := coordt.ActivityID("test")
+
+	// a network size of zero is invalid, so the optimistic publish cannot be created
+	state := p.Advance(ctx, epoch, &EventPoolStartOptimistic[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID:  activityID,
+		Target:      tiny.Key(0b00000001),
+		Message:     tiny.Message{Content: "store this"},
+		Seed:        []tiny.Node{tiny.NewNode(0b00000100)},
+		NetworkSize: 0,
+	})
+
+	fail, ok := state.(*StatePoolPublishFailure)
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, activityID, fail.ActivityID)
+	require.Error(t, fail.Error)
+
+	// nothing was held, so the pool is idle again
+	require.Nil(t, p.pubIndex[activityID])
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolIdle{}, state)
+}
+
+// TestPoolConcurrentFollowUpsKeepSeparateResults checks that two follow up publishes running at
+// once each finish with only the nodes they contacted, since each owns its own query rather than
+// sharing one.
+func TestPoolConcurrentFollowUpsKeepSeparateResults(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	msg := tiny.Message{Content: "store this"}
+
+	first := coordt.ActivityID("first")
+	second := coordt.ActivityID("second")
+
+	seedA := tiny.NewNode(0b00000100)
+	seedB := tiny.NewNode(0b00001000)
+
+	// both publishes start and each contacts its own seed, since the limit allows two at once
+	state := p.Advance(ctx, epoch, &EventPoolStartFollowUp[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: first,
+		Target:     tiny.Key(0b00000001),
+		Message:    msg,
+		Seed:       []tiny.Node{seedA},
+	})
+	fcState, ok := state.(*StatePoolFindCloser[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, first, fcState.ActivityID)
+	require.Equal(t, seedA, fcState.NodeID)
+
+	state = p.Advance(ctx, epoch, &EventPoolStartFollowUp[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: second,
+		Target:     tiny.Key(0b00000010),
+		Message:    msg,
+		Seed:       []tiny.Node{seedB},
+	})
+	fcState, ok = state.(*StatePoolFindCloser[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, second, fcState.ActivityID)
+	require.Equal(t, seedB, fcState.NodeID)
+
+	// the first publish's query settles on its seed, so it moves on to store with it
+	state = p.Advance(ctx, epoch, &EventPoolGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+		ActivityID:  first,
+		Target:      tiny.Key(0b00000001),
+		NodeID:      seedA,
+		CloserNodes: []tiny.Node{seedA},
+	})
+	srState, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, first, srState.ActivityID)
+	require.Equal(t, seedA, srState.NodeID)
+
+	// once its store lands the first publish finishes having contacted only its own seed
+	state = p.Advance(ctx, epoch, &EventPoolStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: first,
+		NodeID:     seedA,
+		Request:    msg,
+	})
+	fnState, ok := state.(*StatePoolPublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, first, fnState.ActivityID)
+	require.ElementsMatch(t, []tiny.Node{seedA}, fnState.Contacted)
+
+	// the second publish, untouched by the first, settles on and stores with its own seed
+	state = p.Advance(ctx, epoch, &EventPoolGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+		ActivityID:  second,
+		Target:      tiny.Key(0b00000010),
+		NodeID:      seedB,
+		CloserNodes: []tiny.Node{seedB},
+	})
+	srState, ok = state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, second, srState.ActivityID)
+	require.Equal(t, seedB, srState.NodeID)
+
+	state = p.Advance(ctx, epoch, &EventPoolStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: second,
+		NodeID:     seedB,
+		Request:    msg,
+	})
+	fnState, ok = state.(*StatePoolPublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, second, fnState.ActivityID)
+	require.ElementsMatch(t, []tiny.Node{seedB}, fnState.Contacted)
 }
 
 func TestPoolStateInterfaceConformance(t *testing.T) {
@@ -241,6 +426,7 @@ func TestPoolStateInterfaceConformance(t *testing.T) {
 		&StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{},
 		&StatePoolFindCloser[tiny.Key, tiny.Node]{},
 		&StatePoolPublishFinished[tiny.Key, tiny.Node]{},
+		&StatePoolPublishFailure{},
 	}
 	for _, st := range states {
 		st.poolState() // drives test coverage
@@ -276,7 +462,7 @@ func TestPoolReportsNextDue(t *testing.T) {
 	// while finding closer nodes the pool reports the deadline of the outstanding request
 	state = p.Advance(ctx, epoch, &EventPoolPoll{})
 	require.IsType(t, &StatePoolWaiting{}, state)
-	require.Equal(t, epoch.Add(cfg.pCfg.RequestTimeout), state.(*StatePoolWaiting).NextDue)
+	require.Equal(t, epoch.Add(cfg.FollowUp.RequestTimeout), state.(*StatePoolWaiting).NextDue)
 
 	// the node responds with no closer node, ending the query and starting the
 	// follow-up phase
@@ -410,7 +596,7 @@ func TestPoolReportsEarliestNextDueAcrossPublishes(t *testing.T) {
 	// the request deadline is the only instant at which the pool could make progress, so the
 	// static publish having none must not mask it
 	require.IsType(t, &StatePoolWaiting{}, state)
-	require.Equal(t, epoch.Add(cfg.pCfg.RequestTimeout), state.(*StatePoolWaiting).NextDue)
+	require.Equal(t, epoch.Add(cfg.FollowUp.RequestTimeout), state.(*StatePoolWaiting).NextDue)
 }
 
 func TestPoolEventInterfaceConformance(t *testing.T) {

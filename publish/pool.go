@@ -19,25 +19,24 @@ type Publish = coordt.StateMachine[PublishEvent, PublishState]
 // The Pool state machine manages every running publish operation.
 //
 // A publish is started by one of the start events, one per strategy, and runs until it reports
-// that it has finished or is stopped by the [EventPoolStopPublish] event. The pool imposes no
-// limit on how many run at once.
+// that it has finished or is stopped by the [EventPoolStopPublish] event. At most
+// [PoolConfig.Concurrency] publishes are active at once; a publish started while that many are
+// already running is held in the order it arrived and started when one of them finishes.
 //
-// Advancing the pool advances each of its publishes in turn and returns the first
-// instruction any of them produces, so a single advance emits work for one publish only.
-// A publish that is merely waiting produces no instruction and does not stop the walk. If
-// no publish has work the pool reports [StatePoolWaiting], carrying the earliest time any
-// of them could make progress, and if it holds no publishes at all it reports
-// [StatePoolIdle].
-//
-// The pool owns the query pool that strategies run their find closer nodes queries in, and
-// passes it to each publish it creates. That pool is separate from the one serving
-// ordinary queries, so the two can be given different limits.
+// Advancing the pool advances each active publish in turn and returns the first instruction any
+// of them produces, so a single advance emits work for one publish only. A publish that is
+// merely waiting has no instruction to hand out and does not stop the walk. If no publish has
+// work the pool reports [StatePoolWaiting], carrying the earliest time any of them could make
+// progress, and if it has no publishes at all it reports [StatePoolIdle].
 type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	// qp is the pool in which publishes run their find closer nodes queries
-	qp *query.Pool[K, N, M]
+	// self is the node id of the system the pool is running on, passed to each publish it creates
+	self N
 
-	// bcs holds every running publish operation, keyed by its query id
-	bcs map[coordt.ActivityID]Publish
+	// pubs holds every publish operation the pool manages, in the order it arrived
+	pubs []*pubEntry[K, N]
+
+	// pubIndex maps a publish operation's id to its entry
+	pubIndex map[coordt.ActivityID]*pubEntry[K, N]
 
 	// cfg is a copy of the optional configuration supplied to the Pool
 	cfg PoolConfig
@@ -47,9 +46,20 @@ type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	nextDue time.Time
 }
 
+type pubEntry[K kad.Key[K], N kad.NodeID[K]] struct {
+	activityID coordt.ActivityID
+	sm         Publish
+	target     K
+	started    bool
+}
+
 // PoolConfig specifies the configuration for a publish [Pool].
 type PoolConfig struct {
-	pCfg *query.PoolConfig
+	// Concurrency is the maximum number of publish operations that may be active at once.
+	Concurrency int
+
+	// FollowUp is the configuration given to each publish run by the follow up strategy.
+	FollowUp *FollowUpConfig
 
 	// Optimistic is the configuration given to each publish run by the optimistic strategy.
 	Optimistic *OptimisticConfig
@@ -61,8 +71,14 @@ type PoolConfig struct {
 // Validate checks the configuration options and returns an error if any have
 // invalid values.
 func (cfg *PoolConfig) Validate() error {
-	if cfg.pCfg == nil {
-		return fmt.Errorf("query pool config must not be nil")
+	if cfg.Concurrency < 1 {
+		return fmt.Errorf("concurrency must be greater than zero")
+	}
+
+	if cfg.FollowUp == nil {
+		return fmt.Errorf("follow up config must not be nil")
+	} else if err := cfg.FollowUp.Validate(); err != nil {
+		return fmt.Errorf("follow up config: %w", err)
 	}
 
 	if cfg.Optimistic == nil {
@@ -82,16 +98,15 @@ func (cfg *PoolConfig) Validate() error {
 // Options may be overridden before passing to NewPool
 func DefaultPoolConfig() *PoolConfig {
 	return &PoolConfig{
-		pCfg:       query.DefaultPoolConfig(),
-		Optimistic: DefaultOptimisticConfig(),
-		Tracer:     coordt.NoopTracer(),
+		Concurrency: 3, // MAGIC
+		FollowUp:    DefaultFollowUpConfig(),
+		Optimistic:  DefaultOptimisticConfig(),
+		Tracer:      coordt.NoopTracer(),
 	}
 }
 
-// NewPool creates a publish pool along with the query pool its publishes run their find
-// closer nodes queries in. The default configuration is used if cfg is nil. The query pool
-// is created here rather than shared with the one serving ordinary queries so that the two
-// can be given different concurrency limits and neither has to coordinate with the other.
+// NewPool creates a publish pool. The default configuration is used if cfg is nil. self is the
+// node id of the system the pool runs on, passed to each publish it creates.
 func NewPool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, cfg *PoolConfig) (*Pool[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultPoolConfig()
@@ -99,27 +114,20 @@ func NewPool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, cfg 
 		return nil, fmt.Errorf("validate pool config: %w", err)
 	}
 
-	// The query pool traces through the same tracer as the publish pool that owns it.
-	qpCfg := *cfg.pCfg
-	qpCfg.Tracer = cfg.Tracer
-
-	qp, err := query.NewPool[K, N, M](self, &qpCfg)
-	if err != nil {
-		return nil, fmt.Errorf("new query pool: %w", err)
-	}
-
 	return &Pool[K, N, M]{
-		qp:  qp,
-		bcs: map[coordt.ActivityID]Publish{},
-		cfg: *cfg,
+		self:     self,
+		pubs:     make([]*pubEntry[K, N], 0),
+		pubIndex: map[coordt.ActivityID]*pubEntry[K, N]{},
+		cfg:      *cfg,
 	}, nil
 }
 
 // Advance advances the state of the publish [Pool] by advancing its publishes.
 //
-// An event naming a publish is translated and delivered to that publish first, and the
-// rest are then polled in turn until one of them produces an instruction to return. An event
-// that names no publish, such as [EventPoolPoll], goes straight to the walk.
+// An event addressed to a publish is translated and delivered to it first. The publishes are then
+// walked in arrival order: a held publish is started while fewer than [PoolConfig.Concurrency] are
+// active, an active publish is polled, and the first instruction any of them produces is returned.
+// An event not addressed to a publish, such as [EventPoolPoll], goes straight to that walk.
 func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent) (out PoolState) {
 	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
@@ -130,31 +138,72 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 	// the earliest due time is accumulated across the publishes advanced by this call
 	p.nextDue = time.Time{}
 
-	sm, bev := p.handleEvent(ctx, ev)
+	sm, bev, fail := p.handleEvent(ctx, ev)
+	if fail != nil {
+		return fail
+	}
 	if sm != nil && bev != nil {
 		if state, terminal := p.advancePublish(ctx, now, sm, bev); terminal {
 			return state
 		}
 	}
 
-	if len(p.bcs) == 0 {
+	if len(p.pubs) == 0 {
 		return &StatePoolIdle{}
 	}
 
-	// advance the remaining publishes until one of them produces an instruction
-	for _, bsm := range p.bcs {
-		if sm == bsm {
+	for _, e := range p.pubs {
+		if e.sm == sm {
 			continue
 		}
 
-		state, terminal := p.advancePublish(ctx, now, bsm, &EventPublishPoll{})
-		if terminal {
+		var pev PublishEvent
+		switch {
+		case e.started:
+			pev = &EventPublishPoll{}
+		case p.activeCount() < p.cfg.Concurrency:
+			e.started = true
+			pev = &EventPublishStart[K, N]{Target: e.target}
+		default:
+			continue
+		}
+
+		if state, terminal := p.advancePublish(ctx, now, e.sm, pev); terminal {
 			return state
 		}
 	}
 
 	// no publish produced an instruction, so the pool has nothing to do but wait
 	return &StatePoolWaiting{NextDue: p.nextDue}
+}
+
+func (p *Pool[K, N, M]) activeCount() int {
+	n := 0
+	for _, e := range p.pubs {
+		if e.started {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *Pool[K, N, M]) addPub(activityID coordt.ActivityID, sm Publish, target K) {
+	e := &pubEntry[K, N]{activityID: activityID, sm: sm, target: target}
+	p.pubs = append(p.pubs, e)
+	p.pubIndex[activityID] = e
+}
+
+func (p *Pool[K, N, M]) removePub(activityID coordt.ActivityID) {
+	for i := range p.pubs {
+		if p.pubs[i].activityID != activityID {
+			continue
+		}
+		copy(p.pubs[i:], p.pubs[i+1:])
+		p.pubs[len(p.pubs)-1] = nil
+		p.pubs = p.pubs[:len(p.pubs)-1]
+		break
+	}
+	delete(p.pubIndex, activityID)
 }
 
 // recordDue notes a time reported by a waiting publish, keeping the earliest seen
@@ -169,10 +218,13 @@ func (p *Pool[K, N, M]) recordDue(due time.Time) {
 	}
 }
 
-// handleEvent translates a [PoolEvent] into the publish it is addressed to and the event
-// to deliver to it. Both return values are nil when the event names no publish, either
-// because it carries an unknown query id or because it is not addressed to one.
-func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publish, out PublishEvent) {
+// handleEvent routes a [PoolEvent] to the publish it concerns. A start event creates the publish
+// and holds it for the walk to start under the concurrency limit; if the publish cannot be created
+// the third result is a [StatePoolPublishFailure] for the caller to return, rather than the start
+// being dropped. For an event addressed to a running publish, sm and out carry that publish and
+// the event to deliver to it. All three results are nil when no publish matches the event, either
+// because it carries an unknown activity id or because it is not a per-publish event.
+func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publish, out PublishEvent, fail PoolState) {
 	_, span := p.cfg.Tracer.Start(ctx, "Pool.handleEvent", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
@@ -181,71 +233,69 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 
 	switch ev := ev.(type) {
 	case *EventPoolStartFollowUp[K, N, M]:
-		fuCfg := DefaultFollowUpConfig()
+		fuCfg := *p.cfg.FollowUp
 		fuCfg.Tracer = p.cfg.Tracer
-		fu, err := NewFollowUp(ev.ActivityID, p.qp, ev.Message, ev.Seed, fuCfg)
+		fu, err := NewFollowUp(p.self, ev.ActivityID, ev.Message, ev.Seed, &fuCfg)
 		if err != nil {
-			return nil, nil
+			return nil, nil, p.startFailure(ev.ActivityID, err)
 		}
-		p.bcs[ev.ActivityID] = fu
-
-		return p.bcs[ev.ActivityID], &EventPublishStart[K, N]{
-			Target: ev.Target,
-		}
+		p.addPub(ev.ActivityID, fu, ev.Target)
 
 	case *EventPoolStartStatic[K, N, M]:
 		sCfg := DefaultStaticConfig()
 		sCfg.Tracer = p.cfg.Tracer
 		s, err := NewStatic(ev.ActivityID, ev.Message, ev.Nodes, sCfg)
 		if err != nil {
-			return nil, nil
+			return nil, nil, p.startFailure(ev.ActivityID, err)
 		}
-		p.bcs[ev.ActivityID] = s
-
-		return p.bcs[ev.ActivityID], &EventPublishStart[K, N]{
-			Target: ev.Target,
-		}
+		p.addPub(ev.ActivityID, s, ev.Target)
 
 	case *EventPoolStartOptimistic[K, N, M]:
 		oCfg := *p.cfg.Optimistic
 		oCfg.Tracer = p.cfg.Tracer
-		o, err := NewOptimistic(ev.ActivityID, p.qp, ev.Message, ev.Seed, ev.NetworkSize, &oCfg)
+		o, err := NewOptimistic(p.self, ev.ActivityID, ev.Message, ev.Seed, ev.NetworkSize, &oCfg)
 		if err != nil {
-			return nil, nil
+			return nil, nil, p.startFailure(ev.ActivityID, err)
 		}
-		p.bcs[ev.ActivityID] = o
-
-		return p.bcs[ev.ActivityID], &EventPublishStart[K, N]{
-			Target: ev.Target,
-		}
+		p.addPub(ev.ActivityID, o, ev.Target)
 
 	case *EventPoolStopPublish:
-		return p.bcs[ev.ActivityID], &EventPublishStop{}
+		if e, ok := p.pubIndex[ev.ActivityID]; ok {
+			return e.sm, &EventPublishStop{}, nil
+		}
 
 	case *EventPoolGetCloserNodesSuccess[K, N]:
-		return p.bcs[ev.ActivityID], &EventPublishNodeResponse[K, N]{
-			NodeID:      ev.NodeID,
-			CloserNodes: ev.CloserNodes,
+		if e, ok := p.pubIndex[ev.ActivityID]; ok {
+			return e.sm, &EventPublishNodeResponse[K, N]{
+				NodeID:      ev.NodeID,
+				CloserNodes: ev.CloserNodes,
+			}, nil
 		}
 
 	case *EventPoolGetCloserNodesFailure[K, N]:
-		return p.bcs[ev.ActivityID], &EventPublishNodeFailure[K, N]{
-			NodeID: ev.NodeID,
-			Error:  ev.Error,
+		if e, ok := p.pubIndex[ev.ActivityID]; ok {
+			return e.sm, &EventPublishNodeFailure[K, N]{
+				NodeID: ev.NodeID,
+				Error:  ev.Error,
+			}, nil
 		}
 
 	case *EventPoolStoreRecordSuccess[K, N, M]:
-		return p.bcs[ev.ActivityID], &EventPublishStoreRecordSuccess[K, N, M]{
-			NodeID:   ev.NodeID,
-			Request:  ev.Request,
-			Response: ev.Response,
+		if e, ok := p.pubIndex[ev.ActivityID]; ok {
+			return e.sm, &EventPublishStoreRecordSuccess[K, N, M]{
+				NodeID:   ev.NodeID,
+				Request:  ev.Request,
+				Response: ev.Response,
+			}, nil
 		}
 
 	case *EventPoolStoreRecordFailure[K, N, M]:
-		return p.bcs[ev.ActivityID], &EventPublishStoreRecordFailure[K, N, M]{
-			NodeID:  ev.NodeID,
-			Request: ev.Request,
-			Error:   ev.Error,
+		if e, ok := p.pubIndex[ev.ActivityID]; ok {
+			return e.sm, &EventPublishStoreRecordFailure[K, N, M]{
+				NodeID:  ev.NodeID,
+				Request: ev.Request,
+				Error:   ev.Error,
+			}, nil
 		}
 
 	case *EventPoolPoll:
@@ -255,7 +305,14 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 		panic(fmt.Sprintf("unexpected event: %T", ev))
 	}
 
-	return nil, nil
+	return nil, nil, nil
+}
+
+func (p *Pool[K, N, M]) startFailure(activityID coordt.ActivityID, err error) *StatePoolPublishFailure {
+	return &StatePoolPublishFailure{
+		ActivityID: activityID,
+		Error:      fmt.Errorf("start publish: %w", err),
+	}
 }
 
 // advancePublish advances the given publish and translates the state it reports into a
@@ -274,7 +331,7 @@ func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Pu
 			Target:     st.Target,
 		}, true
 	case *StatePublishWaiting:
-		// Waiting carries no instruction for the caller, so it does not end the walk.
+		// A waiting publish has no instruction for the caller, so it does not end the walk.
 		// The time recorded here is reported only if no publish has work to hand out.
 		p.recordDue(st.NextDue)
 	case *StatePublishStoreRecord[K, N, M]:
@@ -284,12 +341,18 @@ func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Pu
 			Message:    st.Message,
 		}, true
 	case *StatePublishFinished[K, N]:
-		delete(p.bcs, st.ActivityID)
+		p.removePub(st.ActivityID)
 		return &StatePoolPublishFinished[K, N]{
 			ActivityID: st.ActivityID,
 			Contacted:  st.Contacted,
 			Errors:     st.Errors,
 			QueryStats: st.QueryStats,
+		}, true
+	case *StatePublishFailure:
+		p.removePub(st.ActivityID)
+		return &StatePoolPublishFailure{
+			ActivityID: st.ActivityID,
+			Error:      st.Error,
 		}, true
 	}
 
@@ -340,6 +403,13 @@ type StatePoolPublishFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 	QueryStats query.QueryStats // the stats of the lookup that found the nodes, zero if none was run
 }
 
+// StatePoolPublishFailure indicates that the publish operation with the id ActivityID could not
+// be started. Error carries the reason it could not start.
+type StatePoolPublishFailure struct {
+	ActivityID coordt.ActivityID // the id of the publish operation that could not start
+	Error      error             // the error that prevented it from starting
+}
+
 // StatePoolIdle means that the publish [Pool] is not managing any publish
 // operations at this time.
 type StatePoolIdle struct{}
@@ -350,6 +420,7 @@ func (*StatePoolFindCloser[K, N]) poolState()      {}
 func (*StatePoolWaiting) poolState()               {}
 func (*StatePoolStoreRecord[K, N, M]) poolState()  {}
 func (*StatePoolPublishFinished[K, N]) poolState() {}
+func (*StatePoolPublishFailure) poolState()        {}
 func (*StatePoolIdle) poolState()                  {}
 
 // PoolEvent is an event intended to advance the state of the publish [Pool] state machine.
@@ -410,8 +481,8 @@ type EventPoolGetCloserNodesSuccess[K kad.Key[K], N kad.NodeID[K]] struct {
 // has failed responding with closer nodes to the Target key for the publish
 // operation with the given id (ActivityID).
 type EventPoolGetCloserNodesFailure[K kad.Key[K], N kad.NodeID[K]] struct {
-	ActivityID coordt.ActivityID // the id of the query that sent the message
-	NodeID     N                 // the node the message was sent to and that has replied
+	ActivityID coordt.ActivityID // the id of the publish operation this failure belongs to
+	NodeID     N                 // the node the message was sent to
 	Target     K                 // the key that closer nodes are searched for
 	Error      error             // the error that caused the failure, if any
 }
@@ -420,7 +491,7 @@ type EventPoolGetCloserNodesFailure[K kad.Key[K], N kad.NodeID[K]] struct {
 // remote node succeeded. Request holds the message that was sent. A response is optional,
 // since a protocol need not confirm a store, so Response may be nil.
 type EventPoolStoreRecordSuccess[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	ActivityID coordt.ActivityID // the id of the query that sent the message
+	ActivityID coordt.ActivityID // the id of the publish operation this outcome belongs to
 	NodeID     N                 // the node the message was sent to
 	Request    M                 // the message that was sent to the remote node
 	Response   M                 // the reply from the remote node, nil if the protocol sends none
@@ -429,7 +500,7 @@ type EventPoolStoreRecordSuccess[K kad.Key[K], N kad.NodeID[K], M coordt.Message
 // EventPoolStoreRecordFailure notifies the publish [Pool] that storing a record with a
 // remote node failed. Request holds the message that was sent and Error the reason it failed.
 type EventPoolStoreRecordFailure[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	ActivityID coordt.ActivityID // the id of the query that sent the message
+	ActivityID coordt.ActivityID // the id of the publish operation this outcome belongs to
 	NodeID     N                 // the node the message was sent to
 	Request    M                 // the message that was sent to the remote node
 	Error      error             // the error that caused the failure

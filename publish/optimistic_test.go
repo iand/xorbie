@@ -8,7 +8,6 @@ import (
 	"gonum.org/v1/gonum/mathext"
 
 	"github.com/iand/xorbie/internal/tiny"
-	"github.com/iand/xorbie/query"
 )
 
 func TestOptimisticConfigValidate(t *testing.T) {
@@ -124,22 +123,17 @@ func TestOptimisticThresholdsFallWithNetworkSize(t *testing.T) {
 
 // newOptimisticTest creates an Optimistic state machine for the query id "test" that walks from
 // seeds towards a target in a network of networkSize nodes, storing the record with
-// replicationFactor of them. Its walk runs in a pool that contacts one node at a time so that the
-// interleaving of the walk and the stores is visible.
+// replicationFactor of them. Its walk contacts one node at a time so that the interleaving of the
+// walk and the stores is visible.
 func newOptimisticTest(t *testing.T, networkSize, replicationFactor int, seeds ...tiny.Node) *Optimistic[tiny.Key, tiny.Node, tiny.Message] {
 	t.Helper()
 
-	qcfg := query.DefaultPoolConfig()
-	qcfg.Concurrency = 1
-
-	qp, err := query.NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), qcfg)
-	require.NoError(t, err)
-
 	cfg := DefaultOptimisticConfig()
 	cfg.ReplicationFactor = replicationFactor
+	cfg.RequestConcurrency = 1
 
 	msg := tiny.Message{Content: "store this"}
-	sm, err := NewOptimistic(testActivityID, qp, msg, seeds, networkSize, cfg)
+	sm, err := NewOptimistic(tiny.NewNode(0), testActivityID, msg, seeds, networkSize, cfg)
 	require.NoError(t, err)
 
 	return sm
@@ -247,7 +241,7 @@ func TestOptimisticReportsWhenTheWalkIsDue(t *testing.T) {
 	wState, ok := state.(*StatePublishWaiting)
 	require.True(t, ok, "state is %T", state)
 	require.Equal(t, testActivityID, wState.ActivityID)
-	require.Equal(t, now.Add(query.DefaultPoolConfig().RequestTimeout), wState.NextDue)
+	require.Equal(t, now.Add(DefaultOptimisticConfig().RequestTimeout), wState.NextDue)
 }
 
 // TestOptimisticAbandonsTheWalkOnTheSetThreshold checks that the walk stops once the nodes
