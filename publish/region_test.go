@@ -112,7 +112,7 @@ func TestRegionCapGatesInFlightPublishes(t *testing.T) {
 	// with the cap full and its store unanswered, a poll waits rather than starting another key
 	state := rp.Advance(ctx, now, &EventRegionPoll{})
 	require.IsType(t, &StateRegionWaiting{}, state)
-	require.True(t, state.(*StateRegionWaiting).NextDue.IsZero())
+	require.Equal(t, now.Add(DefaultStaticConfig().RequestTimeout), state.(*StateRegionWaiting).NextDue)
 
 	// answering the first store frees the slot, so the next poll starts a different key
 	second, ok := rp.Advance(ctx, now, &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
@@ -214,8 +214,8 @@ func TestRegionNotFinishedWhileChildOutstanding(t *testing.T) {
 	}))
 }
 
-// TestRegionRecordsPerKeyFailure checks that a store failure is reported against the key in the
-// finished state.
+// TestRegionRecordsPerKeyFailure checks that a store failure leaves that key's publish unable to
+// meet its quorum, which is reported against the key as [ErrQuorumNotReached] in the finished state.
 func TestRegionRecordsPerKeyFailure(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
@@ -238,8 +238,7 @@ func TestRegionRecordsPerKeyFailure(t *testing.T) {
 	require.True(t, ok, "state is %T", state)
 	require.Len(t, fin.Results, 1)
 	require.Equal(t, tiny.Key(1), fin.Results[0].Key)
-	require.Contains(t, fin.Results[0].Contacted, node)
-	require.Equal(t, failure, fin.Results[0].Errors[node.String()].Err)
+	require.ErrorIs(t, fin.Results[0].Err, ErrQuorumNotReached)
 }
 
 // TestRegionIgnoresUnknownChildOutcome checks that an outcome naming a child the region never

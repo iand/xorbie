@@ -22,8 +22,10 @@ import (
 // r nodes closest to it, so an over-large region never stores a key with more than r
 // nodes.
 //
-// Once every key has been published it emits [StateRegionFinished], reporting for each key the nodes
-// contacted and the error any of them returned.
+// A key's publish succeeds only when every one of its nodes stores the record; the first node
+// failure or timeout fails that key. Once every key has been published it emits
+// [StateRegionFinished], reporting for each key the nodes it contacted and the error its publish
+// failed with, if any.
 type Region[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// aid is the unique id of this region state machine
 	aid coordt.ActivityID
@@ -69,6 +71,9 @@ type RegionKeyResult[K kad.Key[K], N kad.NodeID[K]] struct {
 		Node N     // a node from the Contacted slice
 		Err  error // the error that happened when contacting that Node
 	}
+
+	// Err is non-nil when the publish for this key failed, wrapping [ErrDidNotStart] or [ErrTimeout] where one applies.
+	Err error
 }
 
 // RegionConfig specifies the configuration for a [Region].
@@ -216,7 +221,12 @@ func (rp *Region[K, N, M]) advancePool(ctx context.Context, now time.Time, ev Po
 			}
 			ev = rp.nextPoolEvent()
 		case *StatePoolPublishFailure:
-			panic("unreachable since static never emits this state")
+			i, ok := rp.childKey[st.ActivityID]
+			if ok {
+				rp.completed++
+				rp.results[i].Err = st.Error
+			}
+			ev = rp.nextPoolEvent()
 		case *StatePoolWaiting:
 			return rp.waitingOrFinished(st.NextDue)
 		case *StatePoolIdle:
@@ -238,11 +248,13 @@ func (rp *Region[K, N, M]) nextPoolEvent() PoolEvent {
 		k := rp.keys[i]
 		child := coordt.ActivityID(fmt.Sprintf("%s-%d", rp.aid, i))
 		rp.childKey[child] = i
+		nodes := closest(rp.nodes, k, rp.cfg.Replication)
 		return &EventPoolStartStatic[K, N, M]{
 			ActivityID: child,
 			Target:     k,
 			Message:    rp.recordSource(k),
-			Nodes:      closest(rp.nodes, k, rp.cfg.Replication),
+			Nodes:      nodes,
+			Quorum:     len(nodes),
 		}
 	}
 	return &EventPoolPoll{}

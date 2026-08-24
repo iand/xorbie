@@ -550,6 +550,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 			Target:     ev.Target,
 			Message:    ev.Message,
 			Nodes:      ev.Nodes,
+			Quorum:     ev.Quorum,
 		}
 		if ev.Notify != nil {
 			b.notifiers[ev.ActivityID] = &queryNotifier[K, N, M, *EventPublishFinished[K, N]]{monitor: ev.Notify}
@@ -808,7 +809,7 @@ func (b *PublishBehaviour[K, N, M]) advanceRegion(ctx context.Context, now time.
 func (b *PublishBehaviour[K, N, M]) logRegionFinished(st *publish.StateRegionFinished[K, N]) {
 	failed := 0
 	for _, res := range st.Results {
-		if len(res.Errors) > 0 {
+		if res.Err != nil || len(res.Errors) > 0 {
 			failed++
 		}
 	}

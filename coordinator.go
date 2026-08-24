@@ -591,9 +591,9 @@ func (c *Coordinator[K, N, M]) PublishFollowUp(ctx context.Context, msg M) (coor
 	return c.awaitPublish(ctx, waiter, start)
 }
 
-// PublishStatic stores msg with the given nodes only. It returns when the publish has
-// finished, with the counts of what it did.
-func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes []N) (coordt.PublishStats, error) {
+// PublishStatic stores msg with the given nodes only, succeeding once quorum of them store the
+// record. It returns when the publish has finished, with the counts of what it did.
+func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes []N, quorum int) (coordt.PublishStats, error) {
 	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.PublishStatic")
 	defer span.End()
 	if any(msg) == nil {
@@ -602,6 +602,10 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 
 	if len(nodes) == 0 {
 		return coordt.PublishStats{}, fmt.Errorf("no nodes supplied for publish")
+	}
+
+	if quorum < 1 || quorum > len(nodes) {
+		return coordt.PublishStats{}, fmt.Errorf("quorum must be between one and the number of nodes")
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -615,6 +619,7 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 		Target:     msg.Target(),
 		Message:    msg,
 		Nodes:      nodes,
+		Quorum:     quorum,
 		Notify:     waiter,
 	})
 

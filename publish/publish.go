@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"errors"
 	"time"
 
 	"github.com/ipfs/go-libdht/kad"
@@ -8,6 +9,19 @@ import (
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/query"
 )
+
+// ErrDidNotStart reports that a publish operation could not begin.
+var ErrDidNotStart = errors.New("publish did not start")
+
+// ErrTimeout reports that a store record request or the whole publish operation passed its deadline.
+var ErrTimeout = errors.New("publish timed out")
+
+// ErrQuorumNotReached reports that a static publish ran out of nodes to try before the required
+// number of them stored the record.
+var ErrQuorumNotReached = errors.New("publish quorum not reached")
+
+// ErrPublishStopped reports that a publish operation was stopped by an [EventPublishStop] event.
+var ErrPublishStopped = errors.New("publish stopped")
 
 // PublishState must be implemented by all states that a [Publish] state machine can
 // reach. A state is the output of advancing a machine, and carries an instruction that the
@@ -63,11 +77,14 @@ type StatePublishFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 // observes this state, since it never polls a publish it has not yet started.
 type StatePublishIdle struct{}
 
-// StatePublishFailure indicates that a [Publish] state machine could not begin its operation.
-// Error carries the reason it could not start.
+// StatePublishFailure indicates that a [Publish] state machine did not complete its operation,
+// whether because it could not begin, a request or the whole operation passed its deadline, a
+// static publish ran out of nodes before its quorum stored the record, or the operation was
+// stopped. Error carries the reason and matches [ErrDidNotStart], [ErrTimeout],
+// [ErrQuorumNotReached] or [ErrPublishStopped] under errors.Is where one applies.
 type StatePublishFailure struct {
-	ActivityID coordt.ActivityID // the id of the publish operation that could not start
-	Error      error             // the error that prevented it from starting
+	ActivityID coordt.ActivityID // the id of the publish operation that failed
+	Error      error             // the error that caused the failure
 }
 
 func (*StatePublishFindCloser[K, N]) publishState()     {}

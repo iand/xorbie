@@ -651,7 +651,7 @@ func TestCoordinatorPublishStaticReportsNoLookup(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
-		stats, err := c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID})
+		stats, err := c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID}, 2)
 		require.NoError(t, err)
 
 		require.Zero(t, stats.QueryRequests)

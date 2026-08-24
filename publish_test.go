@@ -52,6 +52,7 @@ func TestPublishBehaviourContactsAllSeeds(t *testing.T) {
 		Target:     msg.Target(),
 		Message:    msg,
 		Nodes:      seeds,
+		Quorum:     len(seeds),
 		Notify:     NewPublishWaiter[tiny.Key, tiny.Node, tiny.Message](0),
 	})
 

@@ -209,7 +209,7 @@ func TestPoolFollowUpLifecycle(t *testing.T) {
 }
 
 // TestPoolStopsNamedPublish checks that the pool delivers a stop to the publish the event
-// names and drops it once it reports that it has finished.
+// names and drops it once it reports that it failed.
 func TestPoolStopsNamedPublish(t *testing.T) {
 	ctx := context.Background()
 	cfg := DefaultPoolConfig()
@@ -225,12 +225,13 @@ func TestPoolStopsNamedPublish(t *testing.T) {
 		Target:     tiny.Key(0b00000001),
 		Message:    msg,
 		Nodes:      []tiny.Node{tiny.NewNode(0b00000100)},
+		Quorum:     1,
 	})
 	require.IsType(t, &StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
 
 	state = p.Advance(ctx, epoch, &EventPoolStopPublish{ActivityID: activityID})
 
-	st, ok := state.(*StatePoolPublishFinished[tiny.Key, tiny.Node])
+	st, ok := state.(*StatePoolPublishFailure)
 	require.True(t, ok, "state is %T", state)
 	require.Equal(t, activityID, st.ActivityID)
 
@@ -265,6 +266,7 @@ func TestPoolHoldsPublishesAtConcurrency(t *testing.T) {
 		Target:     target,
 		Message:    msg,
 		Nodes:      []tiny.Node{nodeA},
+		Quorum:     1,
 	})
 	srState, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
 	require.True(t, ok, "state is %T", state)
@@ -276,6 +278,7 @@ func TestPoolHoldsPublishesAtConcurrency(t *testing.T) {
 		Target:     target,
 		Message:    msg,
 		Nodes:      []tiny.Node{nodeB},
+		Quorum:     1,
 	})
 	require.IsType(t, &StatePoolWaiting{}, state)
 
@@ -504,6 +507,7 @@ func TestPoolAdvancesEveryPublish(t *testing.T) {
 		Target:     target,
 		Message:    msg,
 		Nodes:      []tiny.Node{tiny.NewNode(0b00000100), tiny.NewNode(0b00000101)},
+		Quorum:     2,
 	})
 	srState, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
 	require.True(t, ok, "state is %T", state)
@@ -522,6 +526,7 @@ func TestPoolAdvancesEveryPublish(t *testing.T) {
 		Target:     target,
 		Message:    msg,
 		Nodes:      []tiny.Node{tiny.NewNode(0b00000110), tiny.NewNode(0b00000111)},
+		Quorum:     2,
 	})
 	srState, ok = state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
 	require.True(t, ok, "state is %T", state)
@@ -576,6 +581,7 @@ func TestPoolReportsEarliestNextDueAcrossPublishes(t *testing.T) {
 		Target:     target,
 		Message:    msg,
 		Nodes:      []tiny.Node{tiny.NewNode(0b00000110), tiny.NewNode(0b00000111)},
+		Quorum:     2,
 	})
 	srState, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
 	require.True(t, ok, "state is %T", state)

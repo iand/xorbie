@@ -127,12 +127,14 @@ type EventStartFollowUpPublish[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K
 	Notify            QueryMonitor[K, N, M, *EventPublishFinished[K, N]]
 }
 
-// EventStartStaticPublish starts a publish that stores the record with a fixed set of nodes.
+// EventStartStaticPublish starts a publish that stores the record with a fixed set of nodes,
+// succeeding once Quorum of them store it.
 type EventStartStaticPublish[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID coordt.ActivityID
 	Target     K
 	Message    M
 	Nodes      []N
+	Quorum     int
 	Notify     QueryMonitor[K, N, M, *EventPublishFinished[K, N]]
 }
 

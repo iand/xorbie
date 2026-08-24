@@ -244,7 +244,7 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 	case *EventPoolStartStatic[K, N, M]:
 		sCfg := DefaultStaticConfig()
 		sCfg.Tracer = p.cfg.Tracer
-		s, err := NewStatic(ev.ActivityID, ev.Message, ev.Nodes, sCfg)
+		s, err := NewStatic(ev.ActivityID, ev.Message, ev.Nodes, ev.Quorum, sCfg)
 		if err != nil {
 			return nil, nil, p.startFailure(ev.ActivityID, err)
 		}
@@ -443,12 +443,13 @@ type EventPoolStartFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N
 }
 
 // EventPoolStartStatic starts a publish that runs the [Static] strategy, storing the record
-// with a fixed set of nodes.
+// with a fixed set of nodes and succeeding once Quorum of them store it.
 type EventPoolStartStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID coordt.ActivityID // the unique id for this operation
 	Target     K                 // the key the record is stored under
 	Message    M                 // the message that carries the record to the nodes it is stored with
 	Nodes      []N               // the nodes the record is stored with
+	Quorum     int               // the number of nodes that must store the record for the publish to succeed
 }
 
 // EventPoolStartOptimistic starts a publish that runs the [Optimistic] strategy, storing the
