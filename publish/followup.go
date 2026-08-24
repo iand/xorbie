@@ -26,9 +26,9 @@ import (
 //
 // The state machine expects to be notified of the outcome of each store with the
 // [EventPublishStoreRecordSuccess] or [EventPublishStoreRecordFailure] events. A store
-// request has no deadline, so a node that never responds leaves the operation
-// outstanding indefinitely. While the state machine is waiting in either phase, and has
-// nothing it can hand out, it emits [StatePublishWaiting].
+// request is given [FollowUpConfig.RequestTimeout] to complete; a request whose deadline
+// passes counts the node as failed. While the state machine is waiting in either phase, and
+// has nothing it can hand out, it emits [StatePublishWaiting].
 //
 // Once no node is outstanding the state machine emits [StatePublishFinished], reporting
 // every node contacted in the second phase and the error for any that failed. The nodes
@@ -68,8 +68,9 @@ type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// todo holds the nodes that have yet to be asked to store the record, filled from closest
 	todo map[string]N
 
-	// waiting holds the nodes that have been asked to store the record but have yet to reply
-	waiting map[string]N
+	// waiting holds the nodes that have been asked to store the record but have yet to reply,
+	// each with the deadline its request expires at
+	waiting map[string]storeWait[N]
 
 	// success holds the nodes that stored the record
 	success map[string]N
@@ -154,7 +155,7 @@ func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, 
 		msg:        msg,
 		seeds:      seeds,
 		todo:       map[string]N{},
-		waiting:    map[string]N{},
+		waiting:    map[string]storeWait[N]{},
 		success:    map[string]N{},
 		failed: map[string]struct {
 			Node N
@@ -247,18 +248,30 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 			}{Node: n, Err: fmt.Errorf("cancelled")}
 		}
 
-		for k, n := range f.waiting {
+		for k, w := range f.waiting {
 			delete(f.waiting, k)
 			f.failed[k] = struct {
 				Node N
 				Err  error
-			}{Node: n, Err: fmt.Errorf("cancelled")}
+			}{Node: w.node, Err: fmt.Errorf("cancelled")}
+		}
+	}
+
+	// A store request whose deadline passes counts the node as failed, so a node that never
+	// answers does not hold the operation open.
+	for k, w := range f.waiting {
+		if now.After(w.deadline) {
+			delete(f.waiting, k)
+			f.failed[k] = struct {
+				Node N
+				Err  error
+			}{Node: w.node, Err: fmt.Errorf("store record at node %v: %w", w.node, ErrTimeout)}
 		}
 	}
 
 	for k, n := range f.todo {
 		delete(f.todo, k)
-		f.waiting[k] = n
+		f.waiting[k] = storeWait[N]{node: n, deadline: now.Add(f.cfg.RequestTimeout)}
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
 			NodeID:     n,
@@ -267,9 +280,9 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 	}
 
 	if len(f.waiting) > 0 {
-		// a store record request has no deadline, so there is no time at which
-		// advancing this state machine would make progress on its own
-		return &StatePublishWaiting{ActivityID: f.activityID}
+		// a store request is due at its deadline, which is the only time advancing this state
+		// machine could make progress on its own
+		return &StatePublishWaiting{ActivityID: f.activityID, NextDue: f.earliestStoreDue()}
 	}
 
 	if isStopEvent || (len(f.todo) == 0 && len(f.closest) != 0) {
@@ -336,6 +349,16 @@ func (f *FollowUp[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev
 	default:
 		panic(fmt.Sprintf("unexpected query state: %T", st))
 	}
+}
+
+// earliestStoreDue returns the earliest deadline among the outstanding store requests, or the zero
+// time when none is outstanding.
+func (f *FollowUp[K, N, M]) earliestStoreDue() time.Time {
+	var due time.Time
+	for _, w := range f.waiting {
+		due = earlier(due, w.deadline)
+	}
+	return due
 }
 
 func (f *FollowUp[K, N, M]) emptyFinished() *StatePublishFinished[K, N] {

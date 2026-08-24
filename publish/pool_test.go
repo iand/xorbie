@@ -437,8 +437,8 @@ func TestPoolStateInterfaceConformance(t *testing.T) {
 }
 
 // TestPoolReportsNextDue checks that the publish pool reports the due time of the query
-// pool it delegates to while finding closer nodes, and reports nothing scheduled once it
-// moves on to storing records, which carry no deadline.
+// pool it delegates to while finding closer nodes, and reports the store request's deadline
+// once it moves on to storing records.
 func TestPoolReportsNextDue(t *testing.T) {
 	ctx := context.Background()
 	cfg := DefaultPoolConfig()
@@ -477,10 +477,10 @@ func TestPoolReportsNextDue(t *testing.T) {
 	})
 	require.IsType(t, &StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
 
-	// a store record request carries no deadline, so there is nothing scheduled
+	// a store record request now carries a deadline, so the pool reports it
 	state = p.Advance(ctx, epoch, &EventPoolPoll{})
 	require.IsType(t, &StatePoolWaiting{}, state)
-	require.True(t, state.(*StatePoolWaiting).NextDue.IsZero())
+	require.Equal(t, epoch.Add(cfg.FollowUp.RequestTimeout), state.(*StatePoolWaiting).NextDue)
 }
 
 // TestPoolAdvancesEveryPublish checks that a publish waiting on outstanding requests does
