@@ -154,12 +154,14 @@ func DefaultOptimisticConfig() *OptimisticConfig {
 // walk, filling the advances where the walk is waiting, rather than pre-empting it.
 //
 // Once the walk has ended, by exhaustion or by the set threshold, every node among the closest
-// that has not already been asked is asked in turn. When no store is outstanding the machine
-// emits [StatePublishFinished], reporting every node asked to store the record and the error
-// for any that failed.
+// that has not already been asked is asked in turn. A store request is given
+// [OptimisticConfig.RequestTimeout] to complete; a request whose deadline passes counts the node
+// as failed. When no store is outstanding the machine emits [StatePublishFinished], reporting every
+// node asked to store the record and the error for any that failed. Whether the number that stored
+// the record is enough is left to the caller.
 //
-// The [EventPublishStop] event abandons the operation, cancelling the walk if it is still
-// running and recording every node not yet contacted or not yet heard from as having failed.
+// The [EventPublishStop] event abandons the operation, cancelling the walk if it is still running,
+// and emits [StatePublishFailure] carrying [ErrPublishStopped].
 //
 // This is the algorithm described in Trautwein et al. 2023, "IPFS in the Fast Lane:
 // Accelerating Record Storage with Optimistic Provide".
@@ -214,14 +216,15 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// started records whether the operation has begun
 	started bool
 
-	// stopped records whether the operation was abandoned by an [EventPublishStop]
-	stopped bool
+	// failErr is the error the operation failed with, nil until it fails
+	failErr error
 
 	// todo holds the nodes that have yet to be asked to store the record
 	todo map[string]N
 
-	// waiting holds the nodes that have been asked to store the record but have yet to reply
-	waiting map[string]N
+	// waiting holds the nodes that have been asked to store the record but have yet to reply,
+	// each with the deadline its request expires at
+	waiting map[string]storeWait[N]
 
 	// contacted holds every node asked to store the record, in the order they were asked
 	contacted []N
@@ -280,7 +283,7 @@ func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N
 		setThreshold:        set,
 		seen:                map[string]struct{}{},
 		todo:                map[string]N{},
-		waiting:             map[string]N{},
+		waiting:             map[string]storeWait[N]{},
 		failed: map[string]struct {
 			Node N
 			Err  error
@@ -302,6 +305,11 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
 	}()
+
+	// A failed operation is sticky and reports the same failure on every later advance.
+	if o.failErr != nil {
+		return o.failure()
+	}
 
 	// the walk's due time is taken from the query as this call advances it
 	o.nextDue = time.Time{}
@@ -333,10 +341,10 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		o.qry = qry
 		qev = &query.EventQueryPoll{}
 	case *EventPublishStop:
-		o.stopped = true
 		if o.qry != nil {
 			o.advanceQuery(ctx, now, &query.EventQueryCancel{})
 		}
+		return o.fail(ErrPublishStopped)
 	case *EventPublishNodeResponse[K, N]:
 		o.discover(ev.CloserNodes)
 		if o.qry != nil {
@@ -356,7 +364,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		delete(o.waiting, ev.NodeID.String())
 	case *EventPublishStoreRecordFailure[K, N, M]:
 		delete(o.waiting, ev.NodeID.String())
-		o.fail(ev.NodeID, ev.Error)
+		o.failNode(ev.NodeID, ev.Error)
 	case *EventPublishPoll:
 		if o.qry != nil {
 			qev = &query.EventQueryPoll{}
@@ -370,7 +378,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 	// which replaces whatever the event would otherwise have asked the walk to do. Judging this
 	// before the walk is advanced is what keeps a request that has become pointless from being
 	// sent.
-	if o.walking && !o.stopped && o.setThresholdMet() {
+	if o.walking && o.setThresholdMet() {
 		o.advanceQuery(ctx, now, &query.EventQueryCancel{})
 		qev = nil
 	}
@@ -381,32 +389,18 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		}
 	}
 
-	// A stopped operation asks for nothing more, so every node it had not finished with counts
-	// as a failure and the operation is over. Reporting it here rather than falling through to
-	// the checks below is what stops a walk that is still marked as running from holding the
-	// operation open indefinitely.
-	if o.stopped {
-		for k, n := range o.todo {
-			delete(o.todo, k)
-			o.fail(n, fmt.Errorf("cancelled"))
-		}
-
-		for k, n := range o.waiting {
+	// A store request whose deadline passes counts the node as failed, so a node that never
+	// answers does not hold the operation open.
+	for k, w := range o.waiting {
+		if now.After(w.deadline) {
 			delete(o.waiting, k)
-			o.fail(n, fmt.Errorf("cancelled"))
-		}
-
-		return &StatePublishFinished[K, N]{
-			ActivityID: o.activityID,
-			Contacted:  o.contacted,
-			Errors:     o.failed,
-			QueryStats: o.queryStats,
+			o.failNode(w.node, fmt.Errorf("store record at node %v: %w", w.node, ErrTimeout))
 		}
 	}
 
 	for k, n := range o.todo {
 		delete(o.todo, k)
-		o.waiting[k] = n
+		o.waiting[k] = storeWait[N]{node: n, deadline: now.Add(o.cfg.RequestTimeout)}
 		o.contacted = append(o.contacted, n)
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: o.activityID,
@@ -416,9 +410,9 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 	}
 
 	if len(o.waiting) > 0 || o.walking {
-		// a store record request has no deadline, so the only time at which this state
-		// machine could make progress on its own is when a walk request times out
-		return &StatePublishWaiting{ActivityID: o.activityID, NextDue: o.nextDue}
+		// the walk reports the time its own next request is due; a store request is due at its
+		// deadline, so the machine could next make progress at the earlier of the two
+		return &StatePublishWaiting{ActivityID: o.activityID, NextDue: earlier(o.nextDue, o.earliestStoreDue())}
 	}
 
 	if o.started {
@@ -526,14 +520,9 @@ func (o *Optimistic[K, N, M]) setThresholdMet() bool {
 }
 
 // endWalk marks the walk as over and queues a store for every one of the closest known nodes
-// that has not already been asked. An abandoned operation queues nothing, so that a node it
-// never contacted is not reported as one it failed to store with.
+// that has not already been asked.
 func (o *Optimistic[K, N, M]) endWalk() {
 	o.walking = false
-
-	if o.stopped {
-		return
-	}
 
 	limit := min(o.cfg.ReplicationFactor, len(o.found))
 	for _, f := range o.found[:limit] {
@@ -551,10 +540,33 @@ func (o *Optimistic[K, N, M]) endWalk() {
 	}
 }
 
-// fail records that a node did not store the record.
-func (o *Optimistic[K, N, M]) fail(n N, err error) {
+// failNode records that a node did not store the record.
+func (o *Optimistic[K, N, M]) failNode(n N, err error) {
 	o.failed[n.String()] = struct {
 		Node N
 		Err  error
 	}{Node: n, Err: err}
+}
+
+// fail records err as the reason the operation failed and returns the failure state.
+func (o *Optimistic[K, N, M]) fail(err error) PublishState {
+	o.failErr = err
+	return o.failure()
+}
+
+func (o *Optimistic[K, N, M]) failure() *StatePublishFailure {
+	return &StatePublishFailure{
+		ActivityID: o.activityID,
+		Error:      o.failErr,
+	}
+}
+
+// earliestStoreDue returns the earliest deadline among the outstanding store requests, or the zero
+// time when none is outstanding.
+func (o *Optimistic[K, N, M]) earliestStoreDue() time.Time {
+	var due time.Time
+	for _, w := range o.waiting {
+		due = earlier(due, w.deadline)
+	}
+	return due
 }

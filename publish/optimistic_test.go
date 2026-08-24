@@ -325,9 +325,9 @@ func TestOptimisticWalksOnWhileTooFewNodesAreKnown(t *testing.T) {
 	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
 }
 
-// TestOptimisticStopAbandonsOutstandingWork checks that stopping a publish records the nodes it
-// had not finished with as failures.
-func TestOptimisticStopAbandonsOutstandingWork(t *testing.T) {
+// TestOptimisticStopFails checks that stopping a publish fails the operation, carrying
+// [ErrPublishStopped].
+func TestOptimisticStopFails(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
@@ -353,21 +353,15 @@ func TestOptimisticStopAbandonsOutstandingWork(t *testing.T) {
 	require.IsType(t, &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
 
 	state = sm.Advance(ctx, now, &EventPublishStop{})
-	fState, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	fState, ok := state.(*StatePublishFailure)
 	require.True(t, ok, "state is %T", state)
-	require.Contains(t, fState.Errors, near.String())
-
-	// every node reported as a failure is one the record was asked to be stored with, which is
-	// what the finished state promises
-	for key := range fState.Errors {
-		require.Contains(t, nodeKeys(fState.Contacted), key)
-	}
+	require.Equal(t, testActivityID, fState.ActivityID)
+	require.ErrorIs(t, fState.Error, ErrPublishStopped)
 }
 
-// TestOptimisticStopWhileWalkingFinishes checks that stopping a publish whose walk is still
-// running ends the operation, rather than leaving it waiting on a walk that will never be
-// advanced again.
-func TestOptimisticStopWhileWalkingFinishes(t *testing.T) {
+// TestOptimisticStopWhileWalkingFails checks that stopping a publish whose walk is still running
+// fails the operation, rather than leaving it waiting on a walk that will never be advanced again.
+func TestOptimisticStopWhileWalkingFails(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
@@ -381,25 +375,59 @@ func TestOptimisticStopWhileWalkingFinishes(t *testing.T) {
 	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
 	require.True(t, sm.walking)
 
-	// nothing has been stored and the walk is mid-flight, so the operation finishes with
-	// nothing contacted rather than reporting that it is waiting
+	// nothing has been stored and the walk is mid-flight, so the operation fails rather than
+	// reporting that it is waiting
 	state = sm.Advance(ctx, now, &EventPublishStop{})
-	fState, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	fState, ok := state.(*StatePublishFailure)
 	require.True(t, ok, "state is %T", state)
-	require.Empty(t, fState.Contacted)
-	require.Empty(t, fState.Errors)
+	require.ErrorIs(t, fState.Error, ErrPublishStopped)
 
 	// and it reports the same on every later advance
 	state = sm.Advance(ctx, now, &EventPublishPoll{})
-	require.IsType(t, &StatePublishFinished[tiny.Key, tiny.Node]{}, state)
+	require.IsType(t, &StatePublishFailure{}, state)
 }
 
-// nodeKeys returns the string form of each node, which is how a finished publish keys the
-// errors it reports.
-func nodeKeys(nodes []tiny.Node) []string {
-	keys := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		keys = append(keys, n.String())
-	}
-	return keys
+// TestOptimisticStoreRequestTimesOut checks that a store request whose deadline passes drops the
+// node as a failure wrapping [ErrTimeout] rather than holding the operation open, and that the
+// publish finishes reporting it.
+func TestOptimisticStoreRequestTimesOut(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultOptimisticConfig()
+	cfg.ReplicationFactor = 2
+	cfg.RequestConcurrency = 1
+
+	target := tiny.Key(0)
+	seed := tiny.NewNode(40)
+	a := tiny.NewNode(4)
+	b := tiny.NewNode(8)
+
+	msg := tiny.Message{Content: "store this"}
+	sm, err := NewOptimistic(tiny.NewNode(0), testActivityID, msg, []tiny.Node{seed}, 64, cfg)
+	require.NoError(t, err)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// the seed reports two nodes that satisfy the set threshold, so the walk is abandoned and the
+	// record is stored with them
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      seed,
+		CloserNodes: []tiny.Node{a, b},
+	})
+	first := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID
+	state = sm.Advance(ctx, now, &EventPublishPoll{})
+	second := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID
+
+	// one node stores the record; past the request deadline the other is dropped as timed out,
+	// and the publish finishes reporting it as a failure
+	state = sm.Advance(ctx, now, &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: first})
+	require.IsType(t, &StatePublishWaiting{}, state)
+	state = sm.Advance(ctx, now.Add(cfg.RequestTimeout).Add(1), &EventPublishPoll{})
+
+	fState, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.ElementsMatch(t, []tiny.Node{a, b}, fState.Contacted)
+	require.ErrorIs(t, fState.Errors[second.String()].Err, ErrTimeout)
 }

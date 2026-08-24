@@ -627,8 +627,8 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 }
 
 // PublishOptimistic stores msg with nodes close to its key, storing with each node as the lookup
-// finds it rather than waiting for the lookup to settle. It returns when the publish has
-// finished, with the counts of what it did.
+// finds it rather than waiting for the lookup to settle. It returns when the publish has finished,
+// with the counts of what it did.
 //
 // The strategy derives its distance thresholds from the size of the network, which is not known
 // until enough lookups have completed. Until then this stores nothing and returns
