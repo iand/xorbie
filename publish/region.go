@@ -13,51 +13,66 @@ import (
 	"github.com/iand/xorbie/coordt"
 )
 
-// The RegionPublish state machine schedules the publishing of every key in a surveyed region.
+// The Region state machine publishes a set of keys to a region of nodes.
 //
-// It doesn't do any network work of its own. For each key it emits [StateRegionStartKey], asking
-// the caller to start an ordinary [Static] publish that stores the key with its closest nodes in
-// the region. RegionPublish doesn't hold a [Static] machine; those live in the [Pool] the caller
-// drives. RegionPublish is only a scheduler over the region's keys.
+// It owns an inner publish [Pool] and creates one publish run per key in it using
+// the [Static] strategy. It builds each key's publish message from the injected record
+// source. The pool is capped at maxInFlight, so no more than that many per-key
+// publishes run at once; the rest are held until a slot frees. Each key is offered the
+// r nodes closest to it, so an over-large region never stores a key with more than r
+// nodes.
 //
-// The keys and the region's node set are fixed when the machine is created. A poll while a key
-// remains and fewer than maxInFlight per-key publishes are in flight emits [StateRegionStartKey]
-// for the next key, one key per poll. Each key is offered the r nodes closest to it, so an
-// over-large region never stores a key with more than r nodes.
-//
-// The caller reports a per-key publish finishing with [EventRegionKeyDone], which frees a slot but
-// doesn't start a key; the next poll starts the key the freed slot allows. While every key has
-// started but some publish is still outstanding, or the in-flight limit holds keys back, the
-// machine emits [StateRegionWaiting]. Once every key has started and nothing is left in flight it
-// emits [StateRegionFinished].
-type RegionPublish[K kad.Key[K], N kad.NodeID[K]] struct {
-	// regionID is the id of this region publish, used to derive the child publish ids
-	regionID coordt.ActivityID
+// Once every key has been published it emits [StateRegionFinished], reporting for each key the nodes
+// contacted and the error any of them returned.
+type Region[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
+	// aid is the unique id of this region state machine
+	aid coordt.ActivityID
 
-	// keys is the snapshot of region keys to publish
+	// cfg is a copy of the optional configuration supplied to the state machine
+	cfg RegionConfig
+
+	// keys is the snapshot of keys to publish
 	keys []K
 
-	// nodes is the region's node set, from which each key's closest nodes are chosen
+	// nodes is the node set from which each key's closest nodes are chosen
 	nodes []N
 
-	// r is the number of closest nodes each key is stored with
-	r int
+	// recordSource builds the message that stores a key
+	recordSource func(k K) M
 
-	// maxInFlight is the greatest number of per-key publishes that may be in flight at once
-	maxInFlight int
+	// pool is the inner publish pool that manages the per-key publish runs
+	pool *Pool[K, N, M]
 
-	// cursor is the index of the next key to start
+	// cursor is the index of the next key to hand to the pool
 	cursor int
 
-	// inflight maps the id of each started per-key publish to the index of its key
-	inflight map[coordt.ActivityID]int
+	// completed is the number of per-key publish runs that have reported an outcome
+	completed int
 
-	// tracer traces the execution of this state machine
-	tracer trace.Tracer
+	// childKey maps the id of each per-key publish run to the index of its key
+	childKey map[coordt.ActivityID]int
+
+	// results holds the outcome of each key, indexed by the key's position in keys
+	results []RegionKeyResult[K, N]
 }
 
-// RegionPublishConfig specifies the configuration for a [RegionPublish].
-type RegionPublishConfig struct {
+// RegionKeyResult reports the outcome of publishing one region key.
+type RegionKeyResult[K kad.Key[K], N kad.NodeID[K]] struct {
+	// Key is the key that was published.
+	Key K
+
+	// Contacted holds every node asked to store the key, successful or not.
+	Contacted []N
+
+	// Errors is keyed by the string form of a contacted node and holds the error it returned.
+	Errors map[string]struct {
+		Node N     // a node from the Contacted slice
+		Err  error // the error that happened when contacting that Node
+	}
+}
+
+// RegionConfig specifies the configuration for a [Region].
+type RegionConfig struct {
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
 
@@ -69,7 +84,7 @@ type RegionPublishConfig struct {
 }
 
 // Validate checks the configuration options and returns an error if any have invalid values.
-func (cfg *RegionPublishConfig) Validate() error {
+func (cfg *RegionConfig) Validate() error {
 	if cfg.Tracer == nil {
 		return &coordt.ConfigurationError{
 			Component: "RegionPublishConfig",
@@ -91,79 +106,153 @@ func (cfg *RegionPublishConfig) Validate() error {
 	return nil
 }
 
-// DefaultRegionPublishConfig returns the default configuration options for a [RegionPublish].
+// DefaultRegionPublishConfig returns the default configuration options for a [Region].
 // Options may be overridden before passing to [NewRegionPublish].
-func DefaultRegionPublishConfig() *RegionPublishConfig {
-	return &RegionPublishConfig{
+func DefaultRegionPublishConfig() *RegionConfig {
+	return &RegionConfig{
 		Tracer:      coordt.NoopTracer(),
 		Replication: 20, // MAGIC
 		MaxInFlight: 16, // MAGIC
 	}
 }
 
-// NewRegionPublish creates a state machine that publishes each key in keys with its
-// [RegionPublishConfig.Replication] closest nodes drawn from nodes, running at most
-// [RegionPublishConfig.MaxInFlight] per-key publishes at once and reporting under the region id
-// regionID.
-func NewRegionPublish[K kad.Key[K], N kad.NodeID[K]](regionID coordt.ActivityID, keys []K, nodes []N, cfg *RegionPublishConfig) (*RegionPublish[K, N], error) {
+// NewRegionPublish creates a state machine that publishes each key in keys with the closest nodes drawn from nodes.
+func NewRegionPublish[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](aid coordt.ActivityID, self N, keys []K, nodes []N, recordSource func(k K) M, cfg *RegionConfig) (*Region[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultRegionPublishConfig()
 	} else if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
-	return &RegionPublish[K, N]{
-		regionID:    regionID,
-		keys:        keys,
-		nodes:       nodes,
-		r:           cfg.Replication,
-		maxInFlight: cfg.MaxInFlight,
-		inflight:    map[coordt.ActivityID]int{},
-		tracer:      cfg.Tracer,
+	if recordSource == nil {
+		return nil, &coordt.ConfigurationError{
+			Component: "RegionPublish",
+			Err:       fmt.Errorf("record source must not be nil"),
+		}
+	}
+
+	poolCfg := DefaultPoolConfig()
+	poolCfg.Tracer = cfg.Tracer
+	poolCfg.Concurrency = cfg.MaxInFlight
+
+	pool, err := NewPool[K, N, M](self, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("create publish pool: %w", err)
+	}
+
+	results := make([]RegionKeyResult[K, N], len(keys))
+	for i, k := range keys {
+		results[i].Key = k
+	}
+
+	return &Region[K, N, M]{
+		aid:          aid,
+		cfg:          *cfg,
+		keys:         keys,
+		nodes:        nodes,
+		recordSource: recordSource,
+		pool:         pool,
+		childKey:     map[coordt.ActivityID]int{},
+		results:      results,
 	}, nil
 }
 
-// Advance advances the state of the [RegionPublish] state machine.
-func (rp *RegionPublish[K, N]) Advance(ctx context.Context, now time.Time, ev RegionEvent) (out RegionState) {
-	_, span := rp.tracer.Start(ctx, "RegionPublish.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+// Handles reports whether the per-key publish with the id childID belongs to this region.
+func (rp *Region[K, N, M]) Handles(childID coordt.ActivityID) bool {
+	_, ok := rp.childKey[childID]
+	return ok
+}
+
+// Advance advances the state of the publish state machine.
+func (rp *Region[K, N, M]) Advance(ctx context.Context, now time.Time, ev RegionEvent) (out RegionState) {
+	ctx, span := rp.cfg.Tracer.Start(ctx, "RegionPublish.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		span.SetAttributes(
 			coordt.AttrOutEvent(out),
 			attribute.Int("cursor", rp.cursor),
 			attribute.Int("keys", len(rp.keys)),
-			attribute.Int("inflight", len(rp.inflight)),
+			attribute.Int("completed", rp.completed),
 		)
 		span.End()
 	}()
 
 	switch ev := ev.(type) {
-	case *EventRegionKeyDone:
-		// freeing a slot is bookkeeping only; a key is started by a poll, not here
-		delete(rp.inflight, ev.ChildID)
 	case *EventRegionPoll:
-		if rp.cursor < len(rp.keys) && len(rp.inflight) < rp.maxInFlight {
-			i := rp.cursor
-			rp.cursor++
-			k := rp.keys[i]
-			child := coordt.ActivityID(fmt.Sprintf("%s-%d", rp.regionID, i))
-			rp.inflight[child] = i
-			return &StateRegionStartKey[K, N]{
-				ChildID: child,
-				Target:  k,
-				Nodes:   closest(rp.nodes, k, rp.r),
-			}
-		}
+		return rp.advancePool(ctx, now, rp.nextPoolEvent())
+	case *EventRegionStoreRecordSuccess[K, N, M]:
+		return rp.advancePool(ctx, now, &EventPoolStoreRecordSuccess[K, N, M]{
+			ActivityID: ev.ActivityID,
+			NodeID:     ev.NodeID,
+			Request:    ev.Request,
+			Response:   ev.Response,
+		})
+	case *EventRegionStoreRecordFailure[K, N, M]:
+		return rp.advancePool(ctx, now, &EventPoolStoreRecordFailure[K, N, M]{
+			ActivityID: ev.ActivityID,
+			NodeID:     ev.NodeID,
+			Request:    ev.Request,
+			Error:      ev.Error,
+		})
 	default:
 		panic(fmt.Sprintf("unexpected event: %T", ev))
 	}
+}
 
-	if rp.cursor < len(rp.keys) || len(rp.inflight) > 0 {
-		// either the cap is holding keys back or a per-key publish is still outstanding; a
-		// per-key publish doesn't have a deadline of its own, so nothing is scheduled
-		return &StateRegionWaiting{}
+func (rp *Region[K, N, M]) advancePool(ctx context.Context, now time.Time, ev PoolEvent) RegionState {
+	for {
+		switch st := rp.pool.Advance(ctx, now, ev).(type) {
+		case *StatePoolStoreRecord[K, N, M]:
+			return &StateRegionStoreRecord[K, N, M]{
+				ActivityID: st.ActivityID,
+				NodeID:     st.NodeID,
+				Message:    st.Message,
+			}
+		case *StatePoolPublishFinished[K, N]:
+			i, ok := rp.childKey[st.ActivityID]
+			if ok {
+				rp.completed++
+				rp.results[i].Contacted = st.Contacted
+				rp.results[i].Errors = st.Errors
+			}
+			ev = rp.nextPoolEvent()
+		case *StatePoolPublishFailure:
+			panic("unreachable since static never emits this state")
+		case *StatePoolWaiting:
+			return rp.waitingOrFinished(st.NextDue)
+		case *StatePoolIdle:
+			return rp.waitingOrFinished(time.Time{})
+		default:
+			panic(fmt.Sprintf("unexpected pool state: %T", st))
+		}
 	}
+}
 
-	return &StateRegionFinished{}
+func (rp *Region[K, N, M]) hasCapacity() bool {
+	return rp.cursor-rp.completed < rp.cfg.MaxInFlight
+}
+
+func (rp *Region[K, N, M]) nextPoolEvent() PoolEvent {
+	if rp.cursor < len(rp.keys) && rp.hasCapacity() {
+		i := rp.cursor
+		rp.cursor++
+		k := rp.keys[i]
+		child := coordt.ActivityID(fmt.Sprintf("%s-%d", rp.aid, i))
+		rp.childKey[child] = i
+		return &EventPoolStartStatic[K, N, M]{
+			ActivityID: child,
+			Target:     k,
+			Message:    rp.recordSource(k),
+			Nodes:      closest(rp.nodes, k, rp.cfg.Replication),
+		}
+	}
+	return &EventPoolPoll{}
+}
+
+func (rp *Region[K, N, M]) waitingOrFinished(nextDue time.Time) RegionState {
+	if rp.completed < len(rp.keys) {
+		return &StateRegionWaiting{NextDue: nextDue}
+	}
+	return &StateRegionFinished[K, N]{Results: rp.results}
 }
 
 // closest returns the r nodes closest to target, or every node when fewer than r are given. It
@@ -179,50 +268,64 @@ func closest[K kad.Key[K], N kad.NodeID[K]](nodes []N, target K, r int) []N {
 	return sorted
 }
 
-// RegionState must be implemented by all states that a [RegionPublish] state machine can reach. A
+// RegionState must be implemented by all states that a [Region] state machine can reach. A
 // state is the output of advancing the machine, and carries an instruction the caller acts on.
 type RegionState interface {
 	regionState()
 }
 
-// StateRegionStartKey indicates that a [RegionPublish] wants a per-key publish started for the
-// key Target, storing it with Nodes. ChildID is the id the caller reports the outcome under with
-// [EventRegionKeyDone].
-type StateRegionStartKey[K kad.Key[K], N kad.NodeID[K]] struct {
-	ChildID coordt.ActivityID // the id of the per-key publish to start
-	Target  K                 // the key to publish
-	Nodes   []N               // the nodes the key is stored with, its closest in the region
+// StateRegionStoreRecord indicates that a [Region] wants Message sent to NodeID to store a
+// key. ActivityID is the id the caller reports the outcome under with [EventRegionStoreRecordSuccess]
+// or [EventRegionStoreRecordFailure].
+type StateRegionStoreRecord[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
+	ActivityID coordt.ActivityID // the id of the per-key publish run that wants to send the message
+	NodeID     N                 // the node to send the message to
+	Message    M                 // the message that stores the key
 }
 
-// StateRegionWaiting indicates that a [RegionPublish] can't start a key, either because the cap
-// on in-flight per-key publishes is reached or because every key has started and some publish is
-// still outstanding.
+// StateRegionWaiting indicates that a [Region] can't hand out a store instruction, either
+// because the cap on in-flight per-key publishes is reached or because every started publish is
+// waiting on a response.
 type StateRegionWaiting struct {
 	NextDue time.Time // the earliest time advancing the region could make progress, zero if there is none
 }
 
-// StateRegionFinished indicates that a [RegionPublish] has started every key and every per-key
-// publish has reported done.
-type StateRegionFinished struct{}
+// StateRegionFinished indicates that a [Region] has published every key, and reports each
+// key's outcome.
+type StateRegionFinished[K kad.Key[K], N kad.NodeID[K]] struct {
+	Results []RegionKeyResult[K, N] // the outcome of each key, in key order
+}
 
-func (*StateRegionStartKey[K, N]) regionState() {}
-func (*StateRegionWaiting) regionState()        {}
-func (*StateRegionFinished) regionState()       {}
+func (*StateRegionStoreRecord[K, N, M]) regionState() {}
+func (*StateRegionWaiting) regionState()              {}
+func (*StateRegionFinished[K, N]) regionState()       {}
 
-// RegionEvent is an event intended to advance the state of a [RegionPublish] state machine. An
+// RegionEvent is an event intended to advance the state of a [Region] state machine. An
 // event flows into a machine and a state flows out of it.
 type RegionEvent interface {
 	regionEvent()
 }
 
-// EventRegionPoll signals a [RegionPublish] that it can start the next key or do housekeeping.
+// EventRegionPoll signals a [Region] that it can start the next key or do housekeeping.
 type EventRegionPoll struct{}
 
-// EventRegionKeyDone notifies a [RegionPublish] that the per-key publish with the id ChildID has
-// finished, freeing a slot.
-type EventRegionKeyDone struct {
-	ChildID coordt.ActivityID // the id of the per-key publish that finished
+// EventRegionStoreRecordSuccess notifies a [Region] that storing a key with a node
+// succeeded.
+type EventRegionStoreRecordSuccess[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
+	ActivityID coordt.ActivityID // the id of the per-key publish run this outcome belongs to
+	NodeID     N                 // the node the message was sent to
+	Request    M                 // the message that was sent to the node
+	Response   M                 // the reply from the node, nil if the protocol sends none
 }
 
-func (*EventRegionPoll) regionEvent()    {}
-func (*EventRegionKeyDone) regionEvent() {}
+// EventRegionStoreRecordFailure notifies a [Region] that storing a key with a node failed.
+type EventRegionStoreRecordFailure[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
+	ActivityID coordt.ActivityID // the id of the per-key publish run this outcome belongs to
+	NodeID     N                 // the node the message was sent to
+	Request    M                 // the message that was sent to the node
+	Error      error             // the error that caused the failure
+}
+
+func (*EventRegionPoll) regionEvent()                        {}
+func (*EventRegionStoreRecordSuccess[K, N, M]) regionEvent() {}
+func (*EventRegionStoreRecordFailure[K, N, M]) regionEvent() {}

@@ -127,10 +127,10 @@ func newRegionPublishBehaviour(t *testing.T, self tiny.Node, ks keystore.Keystor
 	return b
 }
 
-// startRegion drives a region publish start the way a finished survey does, then signals the
-// behaviour ready so a following PerformWhileReady picks the region up.
+// startRegion holds a region for publishing the way a finished survey does, then signals the
+// behaviour ready so a following PerformWhileReady promotes and picks the region up.
 func startRegion(b *PublishBehaviour[tiny.Key, tiny.Node, tiny.Message], region bitstr.Key, nodes []tiny.Node) {
-	b.startRegionPublish(region, nodes)
+	b.holdRegion(region, nodes)
 	signalReady(b.ready)
 }
 
@@ -234,8 +234,8 @@ func TestPublishBehaviourRegionCapAndCompletion(t *testing.T) {
 	})
 	PerformWhileReady(t, ctx, b)
 
-	require.Empty(t, b.regions, "the region is dropped once every key is published")
-	require.Empty(t, b.children, "no per-key publishes remain mapped to a region")
+	require.Nil(t, b.activeRegion, "the active region is cleared once every key is published")
+	require.False(t, b.havePending, "no region is left held")
 }
 
 // TestPublishBehaviourRegionDisabledWithoutKeystore checks that a request to start a region publish
@@ -256,7 +256,8 @@ func TestPublishBehaviourRegionDisabledWithoutKeystore(t *testing.T) {
 
 	evs := PerformWhileReady(t, ctx, b)
 	require.Empty(t, sendMessages(evs), "no stores should be sent when region publishing is disabled")
-	require.Empty(t, b.regions, "no region should be created")
+	require.Nil(t, b.activeRegion, "no region should be created")
+	require.False(t, b.havePending, "no region should be held")
 }
 
 // idlePublishSurvey returns a survey state machine that is always idle.
@@ -410,7 +411,7 @@ func TestPublishBehaviourSurveySendsFindCloser(t *testing.T) {
 	require.Equal(t, self.Key(), gcl.Target)
 }
 
-func TestPublishBehaviourSurveyFinishedStartsRegion(t *testing.T) {
+func TestPublishBehaviourSurveyFinishedHoldsRegion(t *testing.T) {
 	ctx := kadtest.CtxShort(t)
 
 	nodes := testPeers(t, 5)
@@ -430,7 +431,8 @@ func TestPublishBehaviourSurveyFinishedStartsRegion(t *testing.T) {
 
 	_, ok := b.advanceSurvey(ctx, time.Now(), &publish.EventSurveyPoll{})
 	require.False(t, ok)
-	require.Len(t, b.regions, 1, "a finished survey starts a region publish")
+	require.True(t, b.havePending, "a finished survey holds the region for publishing")
+	require.Equal(t, region, b.pendingNodes)
 }
 
 func TestPublishBehaviourSurveyGetCloserNodesSuccess(t *testing.T) {

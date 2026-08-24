@@ -2,6 +2,7 @@ package publish
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,234 +11,251 @@ import (
 	"github.com/iand/xorbie/internal/tiny"
 )
 
-var _ coordt.StateMachine[RegionEvent, RegionState] = (*RegionPublish[tiny.Key, tiny.Node])(nil)
+var _ coordt.StateMachine[RegionEvent, RegionState] = (*Region[tiny.Key, tiny.Node, tiny.Message])(nil)
 
 // testRegionID is the id a region publish under test derives its child ids from.
 const testRegionID = coordt.ActivityID("region")
 
-// newRegionTest creates a RegionPublish for the region id "region" over keys, storing each with
-// its r closest nodes and running at most cap per-key publishes at once.
-func newRegionTest(t *testing.T, keys []tiny.Key, nodes []tiny.Node, r, maxInFlight int) *RegionPublish[tiny.Key, tiny.Node] {
+// regionRecord is the record source used by the region publish tests, tagging each message with its
+// key so a driver can tell which key a store belongs to.
+func regionRecord(k tiny.Key) tiny.Message {
+	return tiny.Message{Content: "region", TargetKey: k}
+}
+
+// newRegionTest creates a RegionPublish for the region id "region" over keys, storing each with its
+// r closest nodes and running at most maxInFlight per-key publishes at once.
+func newRegionTest(t *testing.T, keys []tiny.Key, nodes []tiny.Node, r, maxInFlight int) *Region[tiny.Key, tiny.Node, tiny.Message] {
 	t.Helper()
+	self := tiny.NewNode(0)
 	cfg := DefaultRegionPublishConfig()
 	cfg.Replication = r
 	cfg.MaxInFlight = maxInFlight
-	rp, err := NewRegionPublish(testRegionID, keys, nodes, cfg)
+	rp, err := NewRegionPublish(testRegionID, self, keys, nodes, regionRecord, cfg)
 	require.NoError(t, err)
 	return rp
 }
 
-// TestRegionStartsEveryKeyOnce checks that a region publish starts a per-key publish for each of
-// its keys, one key per advance, and finishes once every child has reported done.
-func TestRegionStartsEveryKeyOnce(t *testing.T) {
+// drive runs the region to completion, replying success to every store record it surfaces. It
+// returns the nodes each key was stored with and the finished state.
+func drive(t *testing.T, rp *Region[tiny.Key, tiny.Node, tiny.Message]) (map[tiny.Key][]tiny.Node, *StateRegionFinished[tiny.Key, tiny.Node]) {
+	t.Helper()
 	ctx := context.Background()
 	now := epoch
 
-	keys := []tiny.Key{1, 2, 3}
-	nodes := []tiny.Node{tiny.NewNode(4), tiny.NewNode(5)}
-
-	// a cap at least as large as the key count lets every key start before any is done
-	sm := newRegionTest(t, keys, nodes, 2, len(keys))
-
-	started := make(map[tiny.Key]bool, len(keys))
-	children := make([]coordt.ActivityID, 0, len(keys))
-
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	for range keys {
-		st, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-		require.True(t, ok, "state is %T", state)
-		require.False(t, started[st.Target], "key started twice")
-		started[st.Target] = true
-		children = append(children, st.ChildID)
-
-		state = sm.Advance(ctx, now, &EventRegionPoll{})
+	perKey := map[tiny.Key][]tiny.Node{}
+	ev := RegionEvent(&EventRegionPoll{})
+	for range 1000 {
+		switch st := rp.Advance(ctx, now, ev).(type) {
+		case *StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message]:
+			perKey[st.Message.TargetKey] = append(perKey[st.Message.TargetKey], st.NodeID)
+			ev = &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+				ActivityID: st.ActivityID,
+				NodeID:     st.NodeID,
+				Request:    st.Message,
+				Response:   st.Message,
+			}
+		case *StateRegionWaiting:
+			ev = &EventRegionPoll{}
+		case *StateRegionFinished[tiny.Key, tiny.Node]:
+			return perKey, st
+		}
 	}
+	t.Fatal("region did not finish")
+	return nil, nil
+}
 
-	require.Len(t, started, len(keys))
+// TestRegionPublishesEveryKeyWithClosestNodes checks that a region stores every key with its r
+// closest nodes in the region, uses each node at most once per key, and reports each key finished.
+func TestRegionPublishesEveryKeyWithClosestNodes(t *testing.T) {
+	keys := []tiny.Key{0b0000_0001, 0b0100_0000, 0b1000_0001}
+	nodes := []tiny.Node{tiny.NewNode(0b0000_0010), tiny.NewNode(0b0100_0001), tiny.NewNode(0b1000_0000), tiny.NewNode(0b1100_0000)}
 
-	// every key is started but none is done, so the region is waiting on its children
-	require.IsType(t, &StateRegionWaiting{}, state)
+	rp := newRegionTest(t, keys, nodes, 2, len(keys))
 
-	// report each child done; the region finishes once none is outstanding
-	for i, child := range children {
-		state = sm.Advance(ctx, now, &EventRegionKeyDone{ChildID: child})
-		if i < len(children)-1 {
-			require.IsType(t, &StateRegionWaiting{}, state)
+	perKey, fin := drive(t, rp)
+
+	require.Len(t, perKey, len(keys), "every key should be published")
+	for _, k := range keys {
+		got := perKey[k]
+		require.Len(t, got, 2, "each key is stored with r nodes")
+		seen := map[string]bool{}
+		for _, n := range got {
+			require.Contains(t, nodes, n, "a stored node must belong to the region")
+			require.False(t, seen[n.String()], "a key must not be stored with the same node twice")
+			seen[n.String()] = true
 		}
 	}
 
-	require.IsType(t, &StateRegionFinished{}, state)
-}
-
-// TestRegionMintsUniqueChildIDs checks that every per-key publish a region starts is given a
-// distinct child id derived from the region id.
-func TestRegionMintsUniqueChildIDs(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
-	keys := []tiny.Key{1, 2, 3}
-	nodes := []tiny.Node{tiny.NewNode(4)}
-
-	sm := newRegionTest(t, keys, nodes, 1, len(keys))
-
-	seen := make(map[coordt.ActivityID]bool, len(keys))
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	for range keys {
-		st, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-		require.True(t, ok, "state is %T", state)
-		require.NotEqual(t, testRegionID, st.ChildID, "child id must differ from the region id")
-		require.False(t, seen[st.ChildID], "child id reused")
-		seen[st.ChildID] = true
-
-		state = sm.Advance(ctx, now, &EventRegionPoll{})
+	require.Len(t, fin.Results, len(keys), "every key has a result")
+	for _, res := range fin.Results {
+		require.Contains(t, keys, res.Key)
+		require.Len(t, res.Contacted, 2)
+		require.Empty(t, res.Errors, "every store succeeded")
 	}
-
-	require.Len(t, seen, len(keys))
 }
 
-// TestRegionCapGatesInFlightPublishes checks that a region starts no more than cap per-key
-// publishes at once and waits rather than starting another when the cap is reached.
+// TestRegionCapGatesInFlightPublishes checks that a region starts no more than maxInFlight per-key
+// publishes at once and waits rather than starting another key while the cap is full.
 func TestRegionCapGatesInFlightPublishes(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
-	keys := []tiny.Key{1, 2, 3, 4}
-	nodes := []tiny.Node{tiny.NewNode(8)}
-
-	sm := newRegionTest(t, keys, nodes, 1, 2)
-
-	// the first two keys start, filling the cap
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionStartKey[tiny.Key, tiny.Node]{}, state)
-	state = sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionStartKey[tiny.Key, tiny.Node]{}, state)
-
-	// with the cap full and keys still to start, a poll waits rather than starting another
-	state = sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionWaiting{}, state)
-
-	require.True(t, state.(*StateRegionWaiting).NextDue.IsZero())
-}
-
-// TestRegionKeyDoneFreesASlot checks that reporting a per-key publish done frees a slot without
-// starting a key, and that the next poll starts the key the freed slot allows.
-func TestRegionKeyDoneFreesASlot(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
 	keys := []tiny.Key{1, 2, 3}
 	nodes := []tiny.Node{tiny.NewNode(8)}
 
-	sm := newRegionTest(t, keys, nodes, 1, 1)
+	rp := newRegionTest(t, keys, nodes, 1, 1)
 
-	// the cap of one lets a single key start
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	first, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
+	// the cap of one lets a single key's store go out
+	first, ok := rp.Advance(ctx, now, &EventRegionPoll{}).(*StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "expected a store record")
 
-	// with the cap full a poll waits
-	state = sm.Advance(ctx, now, &EventRegionPoll{})
+	// with the cap full and its store unanswered, a poll waits rather than starting another key
+	state := rp.Advance(ctx, now, &EventRegionPoll{})
 	require.IsType(t, &StateRegionWaiting{}, state)
+	require.True(t, state.(*StateRegionWaiting).NextDue.IsZero())
 
-	// the child finishing frees the slot but starts no key on its own
-	state = sm.Advance(ctx, now, &EventRegionKeyDone{ChildID: first.ChildID})
-	require.IsType(t, &StateRegionWaiting{}, state)
-
-	// the next poll starts another key now that a slot is free
-	state = sm.Advance(ctx, now, &EventRegionPoll{})
-	second, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
-	require.NotEqual(t, first.Target, second.Target, "same key started twice")
+	// answering the first store frees the slot, so the next poll starts a different key
+	second, ok := rp.Advance(ctx, now, &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: first.ActivityID,
+		NodeID:     first.NodeID,
+		Request:    first.Message,
+	}).(*StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "freeing the slot lets the next key start")
+	require.NotEqual(t, first.Message.TargetKey, second.Message.TargetKey, "a different key starts")
 }
 
-// TestRegionNotFinishedWhileChildOutstanding checks that a region with its cursor exhausted keeps
-// waiting until the last per-key publish reports done.
-func TestRegionNotFinishedWhileChildOutstanding(t *testing.T) {
+// TestRegionMintsUniqueChildIDs checks that every key a region publishes is given a distinct child
+// id derived from, but not equal to, the region id.
+func TestRegionMintsUniqueChildIDs(t *testing.T) {
+	keys := []tiny.Key{1, 2, 3}
+	nodes := []tiny.Node{tiny.NewNode(4)}
+
+	rp := newRegionTest(t, keys, nodes, 1, len(keys))
+
 	ctx := context.Background()
 	now := epoch
 
-	keys := []tiny.Key{1}
-	nodes := []tiny.Node{tiny.NewNode(8)}
-
-	sm := newRegionTest(t, keys, nodes, 1, 1)
-
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	only, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
-
-	// the only key has started, so the cursor is exhausted, but its child is still outstanding
-	state = sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionWaiting{}, state)
-
-	state = sm.Advance(ctx, now, &EventRegionKeyDone{ChildID: only.ChildID})
-	require.IsType(t, &StateRegionFinished{}, state)
+	seen := map[coordt.ActivityID]tiny.Key{}
+	ev := RegionEvent(&EventRegionPoll{})
+	for range 1000 {
+		switch st := rp.Advance(ctx, now, ev).(type) {
+		case *StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message]:
+			require.NotEqual(t, testRegionID, st.ActivityID, "child's activity id must differ from the region's activity id")
+			if k, ok := seen[st.ActivityID]; ok {
+				require.Equal(t, k, st.Message.TargetKey, "a child id is reused for a different key")
+			}
+			seen[st.ActivityID] = st.Message.TargetKey
+			ev = &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{ActivityID: st.ActivityID, NodeID: st.NodeID, Request: st.Message}
+		case *StateRegionWaiting:
+			ev = &EventRegionPoll{}
+		case *StateRegionFinished[tiny.Key, tiny.Node]:
+			require.Len(t, seen, len(keys), "one distinct child id per key")
+			return
+		}
+	}
+	t.Fatal("region did not finish")
 }
 
 // TestRegionOffersEachKeyItsClosestNodes checks that a region offers each key only the r nodes
 // closest to it, so an over-large region never over-stores.
 func TestRegionOffersEachKeyItsClosestNodes(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
-	// four nodes spread across the key space and one key to publish
 	nodes := []tiny.Node{tiny.NewNode(0b0000_0001), tiny.NewNode(0b0000_0010), tiny.NewNode(0b1000_0000), tiny.NewNode(0b1100_0000)}
 	key := tiny.Key(0b0000_0011)
 
-	sm := newRegionTest(t, []tiny.Key{key}, nodes, 2, 1)
+	rp := newRegionTest(t, []tiny.Key{key}, nodes, 2, 1)
 
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	st, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
+	perKey, _ := drive(t, rp)
 
-	// the two nodes closest to 0b0000_0011 are 0b0000_0001 and 0b0000_0010
-	require.Len(t, st.Nodes, 2)
 	want := []tiny.Node{tiny.NewNode(0b0000_0001), tiny.NewNode(0b0000_0010)}
-	require.ElementsMatch(t, want, st.Nodes)
+	require.ElementsMatch(t, want, perKey[key])
 }
 
-// TestRegionSmallerThanReplicationOffersEveryNode checks that a region holding fewer nodes than
-// the replication factor offers a key every node it has.
+// TestRegionSmallerThanReplicationOffersEveryNode checks that a region holding fewer nodes than the
+// replication factor stores a key with every node it has.
 func TestRegionSmallerThanReplicationOffersEveryNode(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
 	nodes := []tiny.Node{tiny.NewNode(4), tiny.NewNode(5)}
 
-	sm := newRegionTest(t, []tiny.Key{1}, nodes, 20, 1)
+	rp := newRegionTest(t, []tiny.Key{1}, nodes, 20, 1)
 
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	st, ok := state.(*StateRegionStartKey[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
-	require.ElementsMatch(t, nodes, st.Nodes)
+	perKey, _ := drive(t, rp)
+	require.ElementsMatch(t, nodes, perKey[1])
 }
 
 // TestRegionWithNoKeysFinishesImmediately checks that a region holding no keys has nothing to
-// start and finishes on its first advance.
+// publish and finishes on its first advance.
 func TestRegionWithNoKeysFinishesImmediately(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
+	rp := newRegionTest(t, nil, []tiny.Node{tiny.NewNode(4)}, 2, 4)
 
-	sm := newRegionTest(t, nil, []tiny.Node{tiny.NewNode(4)}, 2, 4)
-
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionFinished{}, state)
+	state := rp.Advance(context.Background(), epoch, &EventRegionPoll{})
+	fin, ok := state.(*StateRegionFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Empty(t, fin.Results)
 }
 
-// TestRegionIgnoresUnknownChildDone checks that a done event naming a child the region never
-// started leaves its in-flight accounting untouched.
-func TestRegionIgnoresUnknownChildDone(t *testing.T) {
+// TestRegionNotFinishedWhileChildOutstanding checks that a region with every key started keeps
+// waiting until the last store is answered.
+func TestRegionNotFinishedWhileChildOutstanding(t *testing.T) {
 	ctx := context.Background()
 	now := epoch
 
-	keys := []tiny.Key{1, 2}
-	nodes := []tiny.Node{tiny.NewNode(8)}
+	rp := newRegionTest(t, []tiny.Key{1}, []tiny.Node{tiny.NewNode(8)}, 1, 1)
 
-	sm := newRegionTest(t, keys, nodes, 1, 1)
+	only, ok := rp.Advance(ctx, now, &EventRegionPoll{}).(*StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "expected a store record")
 
-	state := sm.Advance(ctx, now, &EventRegionPoll{})
-	require.IsType(t, &StateRegionStartKey[tiny.Key, tiny.Node]{}, state)
+	// the only key has started but its store is unanswered, so the region waits
+	require.IsType(t, &StateRegionWaiting{}, rp.Advance(ctx, now, &EventRegionPoll{}))
 
-	// a done for an id the region never handed out must not free the occupied slot
-	state = sm.Advance(ctx, now, &EventRegionKeyDone{ChildID: coordt.ActivityID("bogus")})
+	// answering the store finishes the region
+	require.IsType(t, &StateRegionFinished[tiny.Key, tiny.Node]{}, rp.Advance(ctx, now, &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: only.ActivityID,
+		NodeID:     only.NodeID,
+		Request:    only.Message,
+	}))
+}
+
+// TestRegionRecordsPerKeyFailure checks that a store failure is reported against the key in the
+// finished state.
+func TestRegionRecordsPerKeyFailure(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	node := tiny.NewNode(8)
+	rp := newRegionTest(t, []tiny.Key{1}, []tiny.Node{node}, 1, 1)
+
+	only, ok := rp.Advance(ctx, now, &EventRegionPoll{}).(*StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "expected a store record")
+
+	failure := errors.New("store refused")
+	state := rp.Advance(ctx, now, &EventRegionStoreRecordFailure[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: only.ActivityID,
+		NodeID:     only.NodeID,
+		Request:    only.Message,
+		Error:      failure,
+	})
+
+	fin, ok := state.(*StateRegionFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Len(t, fin.Results, 1)
+	require.Equal(t, tiny.Key(1), fin.Results[0].Key)
+	require.Contains(t, fin.Results[0].Contacted, node)
+	require.Equal(t, failure, fin.Results[0].Errors[node.String()].Err)
+}
+
+// TestRegionIgnoresUnknownChildOutcome checks that an outcome naming a child the region never
+// started leaves its accounting untouched.
+func TestRegionIgnoresUnknownChildOutcome(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	rp := newRegionTest(t, []tiny.Key{1, 2}, []tiny.Node{tiny.NewNode(8)}, 1, 1)
+
+	require.IsType(t, &StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, rp.Advance(ctx, now, &EventRegionPoll{}))
+
+	// an outcome for an id the region never handed out must not free the occupied slot
+	state := rp.Advance(ctx, now, &EventRegionStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: coordt.ActivityID("bogus"),
+		NodeID:     tiny.NewNode(8),
+	})
 	require.IsType(t, &StateRegionWaiting{}, state)
 }

@@ -201,6 +201,7 @@ func DefaultPublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 		OptimisticIndividualCertainty: 0.9,  // MAGIC
 		OptimisticSetStrictness:       0.1,  // MAGIC
 		RegionMaxInFlight:             16,   // MAGIC
+		VerifyResponse:                func(req, resp M) error { return nil },
 
 		EnableSurvey:             false,
 		SurveyInterval:           22 * time.Hour,  // MAGIC
@@ -215,11 +216,8 @@ func DefaultPublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 }
 
 type PublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	logger *slog.Logger
-	tracer trace.Tracer
-
-	// verifyResponse reports whether a reply shows that a record was stored.
-	verifyResponse func(req, resp M) error
+	// cfg is a copy of the optional configuration supplied to the behaviour
+	cfg PublishConfig[K, N, M]
 
 	// performMu is held while Perform is executing to ensure sequential execution of work.
 	performMu sync.Mutex
@@ -233,29 +231,24 @@ type PublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 	// it must only be accessed while performMu is held
 	survey coordt.StateMachine[publish.SurveyEvent, publish.SurveyState]
 
-	// keystore enumerates the keys this node provides by prefix. It is nil when region
-	// publishing is disabled.
-	keystore keystore.Keystore[K]
+	// self is the node the behaviour runs on, passed to each region publish it starts.
+	self N
 
-	// recordSource builds the message that stores a region key. It is nil when region
-	// publishing is disabled.
-	recordSource func(k K) M
-
-	// regionReplication is the number of closest nodes a region publish stores each key with.
-	regionReplication int
-
-	// regionMaxInFlight is the greatest number of per-key publishes a region publish may have in
-	// flight at once.
-	regionMaxInFlight int
-
-	// regions holds every running region publish, keyed by its region id.
+	// activeRegion is the region publish currently running, or nil when none is.
 	// it must only be accessed while performMu is held
-	regions map[coordt.ActivityID]*publish.RegionPublish[K, N]
+	activeRegion *publish.Region[K, N, M]
 
-	// children records which region started each per-key publish, keyed by the
-	// publish operation's activity id
+	// activeRegionID is the id of the active region publish.
 	// it must only be accessed while performMu is held
-	children map[coordt.ActivityID]coordt.ActivityID
+	activeRegionID coordt.ActivityID
+
+	// pendingPrefix and pendingNodes hold the next surveyed region waiting to be published, valid
+	// only while havePending is set. They apply backpressure: the survey does not start a new region
+	// survey while a region is held.
+	// they must only be accessed while performMu is held
+	pendingPrefix bitstr.Key
+	pendingNodes  []N
+	havePending   bool
 
 	// pendingOutbound is a queue of outbound events.
 	// it must only be accessed while performMu is held
@@ -284,6 +277,11 @@ type PublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 	// it must only be accessed while performMu is held
 	surveyDue time.Time
 
+	// regionDue is the time the active region publish last reported it could next make progress
+	// without an event arriving, or the zero time if it reported none.
+	// it must only be accessed while performMu is held
+	regionDue time.Time
+
 	// pollAgain records that the pool reported a publish ending rather than a due time,
 	// so nextDue is stale until the pool is advanced again.
 	// it must only be accessed while performMu is held
@@ -303,25 +301,12 @@ func NewPublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	}
 
 	b := &PublishBehaviour[K, N, M]{
+		self:      self,
+		cfg:       *cfg,
 		pool:      publishPool,
 		notifiers: make(map[coordt.ActivityID]*queryNotifier[K, N, M, *EventPublishFinished[K, N]]),
 		inbound:   newInboundQueue(cfg.QueueCapacity),
 		ready:     make(chan struct{}, 1),
-		logger:    cfg.Logger.With("behaviour", "publish"),
-		tracer:    cfg.Tracer,
-
-		verifyResponse: cfg.VerifyResponse,
-
-		keystore:          cfg.Keystore,
-		recordSource:      cfg.RecordSource,
-		regionReplication: cfg.RegionReplication,
-		regionMaxInFlight: cfg.RegionMaxInFlight,
-		regions:           make(map[coordt.ActivityID]*publish.RegionPublish[K, N]),
-		children:          make(map[coordt.ActivityID]coordt.ActivityID),
-	}
-
-	if b.verifyResponse == nil {
-		b.verifyResponse = func(req, resp M) error { return nil }
 	}
 
 	var err error
@@ -388,12 +373,12 @@ func (b *PublishBehaviour[K, N, M]) Ready() <-chan struct{} {
 }
 
 func (b *PublishBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := b.tracer.Start(ctx, "PublishBehaviour.Notify")
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.Notify")
 	defer span.End()
 
 	if !b.inbound.enqueue(CtxEvent[BehaviourEvent]{Ctx: ctx, Event: ev}) {
 		b.counterInboundDropped.Add(ctx, 1)
-		b.logger.Debug("dropped inbound event", slog.String("event", fmt.Sprintf("%T", ev)))
+		b.cfg.Logger.Debug("dropped inbound event", slog.String("event", fmt.Sprintf("%T", ev)))
 		b.reportDropped(ctx, ev)
 		return
 	}
@@ -434,7 +419,7 @@ func (b *PublishBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourE
 	b.performMu.Lock()
 	defer b.performMu.Unlock()
 
-	ctx, span := b.tracer.Start(ctx, "PublishBehaviour.Perform")
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.Perform")
 	defer span.End()
 
 	defer func() { b.updateReadyStatus(performed) }()
@@ -456,26 +441,44 @@ func (b *PublishBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourE
 		return ev, true
 	}
 
-	// advance one region publish, startimg the publish it has ready
-	ev, ok = b.advanceRegions(ctx, time.Now())
-	if ok {
-		return ev, true
-	}
-
-	// poll the survey so a due region survey can start
-	ev, ok = b.advanceSurvey(ctx, time.Now(), &publish.EventSurveyPoll{})
-	if ok {
-		return ev, true
-	}
-
-	// poll the publish pool to trigger any timeouts and other scheduled work
-	ev, ok = b.advancePool(ctx, time.Now(), &publish.EventPoolPoll{})
-	if ok {
-		return ev, true
-	}
+	// poll the shared pool, the active region and the survey to give each an opportunity to work
+	b.pollChildren(ctx)
 
 	// return any queued outbound work that may have been generated
 	return b.nextPendingOutbound()
+}
+
+// pollChildren advances the shared publish pool, the active region publish and the survey under one
+// clock, queuing any event each surfaces rather than returning at the first. A held region is
+// promoted into the active slot once it is free, and the survey is not polled while a region is held.
+//
+// pollChildren must only be called while performMu is held.
+func (b *PublishBehaviour[K, N, M]) pollChildren(ctx context.Context) {
+	// every state machine advanced for this poll sees the same instant
+	now := time.Now()
+
+	b.pollAgain = false
+
+	// advance the shared publish pool to trigger any timeouts and other scheduled work
+	if ev, ok := b.advancePool(ctx, now, &publish.EventPoolPoll{}); ok {
+		b.pendingOutbound = append(b.pendingOutbound, ev)
+	}
+
+	// advance the active region publish so it can start the next store it has ready
+	if ev, ok := b.advanceActiveRegion(ctx, now); ok {
+		b.pendingOutbound = append(b.pendingOutbound, ev)
+	}
+
+	// poll the survey so a due region survey can start, but only while no region is held; a held
+	// region applies backpressure, stalling the survey until publishing catches up
+	if !b.havePending {
+		if ev, ok := b.advanceSurvey(ctx, now, &publish.EventSurveyPoll{}); ok {
+			b.pendingOutbound = append(b.pendingOutbound, ev)
+		}
+	}
+
+	// promote a held region into the active slot once it is free
+	b.promotePending()
 }
 
 func (b *PublishBehaviour[K, N, M]) nextPendingOutbound() (BehaviourEvent, bool) {
@@ -514,16 +517,19 @@ func (b *PublishBehaviour[K, N, M]) updateReadyStatus(performed bool) {
 		return
 	}
 
-	b.readyTimer.Arm(earlier(b.nextDue, b.surveyDue))
+	b.readyTimer.Arm(earlier(earlier(b.nextDue, b.surveyDue), b.regionDue))
 }
 
 func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (BehaviourEvent, bool) {
-	ctx, span := b.tracer.Start(ctx, "PublishBehaviour.performNextInbound")
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.performNextInbound")
 	defer span.End()
 	pev, ok := b.nextPendingInbound()
 	if !ok {
 		return nil, false
 	}
+
+	// every state machine advanced for this event sees the same instant
+	now := time.Now()
 
 	var cmd publish.PoolEvent
 	switch ev := pev.Event.(type) {
@@ -563,7 +569,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 
 	case *EventGetCloserNodesSuccess[K, N]:
 		if ev.ActivityID == publish.SurveyActivityID {
-			return b.advanceSurvey(ctx, time.Now(), &publish.EventSurveyFindCloserResponse[K, N]{
+			return b.advanceSurvey(ctx, now, &publish.EventSurveyFindCloserResponse[K, N]{
 				NodeID:      ev.To,
 				CloserNodes: ev.CloserNodes,
 			})
@@ -592,7 +598,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 
 	case *EventGetCloserNodesFailure[K, N]:
 		if ev.ActivityID == publish.SurveyActivityID {
-			return b.advanceSurvey(ctx, time.Now(), &publish.EventSurveyFindCloserFailure[K, N]{
+			return b.advanceSurvey(ctx, now, &publish.EventSurveyFindCloserFailure[K, N]{
 				NodeID: ev.To,
 				Error:  ev.Err,
 			})
@@ -616,20 +622,40 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 				NodeID: info,
 			})
 		}
-		waiter, ok := b.notifiers[ev.ActivityID]
-		if ok {
+		if waiter, ok := b.notifiers[ev.ActivityID]; ok {
 			waiter.TryNotifyProgressed(ctx, &EventQueryProgressed[K, N, M]{
 				NodeID:     ev.To,
 				ActivityID: ev.ActivityID,
 				Response:   ev.Response,
 			})
 		}
-		if err := b.verifyResponse(ev.Request, ev.Response); err != nil {
+
+		storeErr := b.cfg.VerifyResponse(ev.Request, ev.Response)
+
+		// a store for the active region's key is routed to that region, not the shared pool
+		if b.activeRegion != nil && b.activeRegion.Handles(ev.ActivityID) {
+			if storeErr != nil {
+				return b.advanceRegion(ctx, now, &publish.EventRegionStoreRecordFailure[K, N, M]{
+					ActivityID: ev.ActivityID,
+					NodeID:     ev.To,
+					Request:    ev.Request,
+					Error:      storeErr,
+				})
+			}
+			return b.advanceRegion(ctx, now, &publish.EventRegionStoreRecordSuccess[K, N, M]{
+				ActivityID: ev.ActivityID,
+				NodeID:     ev.To,
+				Request:    ev.Request,
+				Response:   ev.Response,
+			})
+		}
+
+		if storeErr != nil {
 			cmd = &publish.EventPoolStoreRecordFailure[K, N, M]{
 				ActivityID: ev.ActivityID,
 				NodeID:     ev.To,
 				Request:    ev.Request,
-				Error:      err,
+				Error:      storeErr,
 			}
 			break
 		}
@@ -648,6 +674,16 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 			ev.To,
 		})
 
+		// a store for the active region's key is routed to that region, not the shared pool
+		if b.activeRegion != nil && b.activeRegion.Handles(ev.ActivityID) {
+			return b.advanceRegion(ctx, now, &publish.EventRegionStoreRecordFailure[K, N, M]{
+				ActivityID: ev.ActivityID,
+				NodeID:     ev.To,
+				Request:    ev.Request,
+				Error:      ev.Err,
+			})
+		}
+
 		// TODO: How do we know it's a StoreRecord response?
 		cmd = &publish.EventPoolStoreRecordFailure[K, N, M]{
 			NodeID:     ev.To,
@@ -663,11 +699,11 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 	}
 
 	// attempt to advance the publish pool
-	return b.advancePool(ctx, time.Now(), cmd)
+	return b.advancePool(ctx, now, cmd)
 }
 
 func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time, ev publish.PoolEvent) (out BehaviourEvent, term bool) {
-	ctx, span := b.tracer.Start(ctx, "PublishBehaviour.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
@@ -702,13 +738,6 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 		// pool must be advanced again to report when the remaining publishes are next due
 		b.pollAgain = true
 
-		// a finished publish that belongs to a region frees that region's slot
-		if regionID, ok := b.children[st.ActivityID]; ok {
-			delete(b.children, st.ActivityID)
-			b.advanceRegion(ctx, now, regionID, &publish.EventRegionKeyDone{ChildID: st.ActivityID})
-			return nil, false
-		}
-
 		waiter, ok := b.notifiers[st.ActivityID]
 		if ok {
 			waiter.NotifyFinished(ctx, &EventPublishFinished[K, N]{
@@ -722,13 +751,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 	case *publish.StatePoolPublishFailure:
 		b.pollAgain = true
 
-		b.logger.Warn("publish failed to start", slog.String("activityid", string(st.ActivityID)), logAttrError(st.Error))
-
-		if regionID, ok := b.children[st.ActivityID]; ok {
-			delete(b.children, st.ActivityID)
-			b.advanceRegion(ctx, now, regionID, &publish.EventRegionKeyDone{ChildID: st.ActivityID})
-			return nil, false
-		}
+		b.cfg.Logger.Warn("publish failed to start", slog.String("activityid", string(st.ActivityID)), logAttrError(st.Error))
 
 		waiter, ok := b.notifiers[st.ActivityID]
 		if ok {
@@ -743,45 +766,93 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 	return nil, false
 }
 
-// advanceRegions advances one region publish, returning the outbound event it produced, if any.
-// Each region is polled in turn until one starts a per-key publish; regions that have nothing to
-// start are skipped, and a region that has finished is dropped.
-func (b *PublishBehaviour[K, N, M]) advanceRegions(ctx context.Context, now time.Time) (BehaviourEvent, bool) {
-	for regionID := range b.regions {
-		ev, ok := b.advanceRegion(ctx, now, regionID, &publish.EventRegionPoll{})
-		if ok {
-			return ev, true
-		}
+// advanceActiveRegion advances the active region, if any, with a poll.
+func (b *PublishBehaviour[K, N, M]) advanceActiveRegion(ctx context.Context, now time.Time) (BehaviourEvent, bool) {
+	if b.activeRegion == nil {
+		return nil, false
 	}
-	return nil, false
+	return b.advanceRegion(ctx, now, &publish.EventRegionPoll{})
 }
 
-// advanceRegion advances the region publish with the given id and acts on the state it reports. A
-// [publish.StateRegionStartKey] starts a static publish for the key in the shared pool; a
-// [publish.StateRegionFinished] drops the region.
-func (b *PublishBehaviour[K, N, M]) advanceRegion(ctx context.Context, now time.Time, regionID coordt.ActivityID, rev publish.RegionEvent) (BehaviourEvent, bool) {
-	rp, ok := b.regions[regionID]
-	if !ok {
+// advanceRegion advances the active region and acts on the state it reports. A
+// [publish.StateRegionStoreRecord] becomes an outbound store message the caller sends; a
+// [publish.StateRegionFinished] frees the active slot for the next region.
+func (b *PublishBehaviour[K, N, M]) advanceRegion(ctx context.Context, now time.Time, rev publish.RegionEvent) (BehaviourEvent, bool) {
+	if b.activeRegion == nil {
 		return nil, false
 	}
 
-	switch st := rp.Advance(ctx, now, rev).(type) {
-	case *publish.StateRegionStartKey[K, N]:
-		b.children[st.ChildID] = regionID
-		return b.advancePool(ctx, now, &publish.EventPoolStartStatic[K, N, M]{
-			ActivityID: st.ChildID,
-			Target:     st.Target,
-			Message:    b.recordSource(st.Target),
-			Nodes:      st.Nodes,
-		})
-	case *publish.StateRegionFinished:
-		// the region is fully published
-		delete(b.regions, regionID)
+	switch st := b.activeRegion.Advance(ctx, now, rev).(type) {
+	case *publish.StateRegionStoreRecord[K, N, M]:
+		return &EventOutboundSendMessage[K, N, M]{
+			ActivityID: st.ActivityID,
+			To:         st.NodeID,
+			Message:    st.Message,
+			Notify:     b,
+		}, true
 	case *publish.StateRegionWaiting:
-		// nothing to start now; a per-key publish finishing frees a slot
+		b.regionDue = st.NextDue
+	case *publish.StateRegionFinished[K, N]:
+		b.logRegionFinished(st)
+		b.activeRegion = nil
+		b.activeRegionID = ""
+		b.regionDue = time.Time{}
+		// the active slot is free, so poll again to promote any held region
+		b.pollAgain = true
 	}
 
 	return nil, false
+}
+
+// logRegionFinished logs a summary of a finished region publish.
+func (b *PublishBehaviour[K, N, M]) logRegionFinished(st *publish.StateRegionFinished[K, N]) {
+	failed := 0
+	for _, res := range st.Results {
+		if len(res.Errors) > 0 {
+			failed++
+		}
+	}
+	b.cfg.Logger.Debug("region publish finished",
+		slog.String("region", string(b.activeRegionID)),
+		slog.Int("keys", len(st.Results)),
+		slog.Int("keys_with_failures", failed),
+	)
+}
+
+// promotePending starts a held region as the active region once the active slot is free, freeing
+// the held slot. A held region with no provided keys leaves the active slot empty so the pipeline
+// is not blocked.
+func (b *PublishBehaviour[K, N, M]) promotePending() {
+	if b.activeRegion != nil || !b.havePending {
+		return
+	}
+
+	prefix, nodes := b.pendingPrefix, b.pendingNodes
+	b.pendingPrefix, b.pendingNodes, b.havePending = "", nil, false
+
+	keys := slices.Collect(b.cfg.Keystore.KeysUnder(prefix))
+	if len(keys) == 0 {
+		// nothing to publish; leave the active slot free so the survey can carry on
+		return
+	}
+
+	// the region id is derived from the prefix so it is stable and unique across regions
+	regionID := coordt.ActivityID("region-" + string(prefix))
+	rpCfg := publish.DefaultRegionPublishConfig()
+	rpCfg.Tracer = b.cfg.Tracer
+	rpCfg.Replication = b.cfg.RegionReplication
+	rpCfg.MaxInFlight = b.cfg.RegionMaxInFlight
+
+	rp, err := publish.NewRegionPublish(regionID, b.self, keys, nodes, b.cfg.RecordSource, rpCfg)
+	if err != nil {
+		b.cfg.Logger.Warn("failed to start region publish", slog.String("prefix", string(prefix)), logAttrError(err))
+		return
+	}
+
+	b.activeRegion = rp
+	b.activeRegionID = regionID
+	// the region step in the next poll starts the first key
+	b.pollAgain = true
 }
 
 // advanceSurvey advances the survey state machine. When no survey is configured it is a no-op, so
@@ -791,13 +862,13 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 		return nil, false
 	}
 
-	ctx, span := b.tracer.Start(ctx, "PublishBehaviour.advanceSurvey")
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advanceSurvey")
 	defer span.End()
 
 	state := b.survey.Advance(ctx, now, ev)
 	switch st := state.(type) {
 	case *publish.StateSurveyFindCloser[K, N]:
-		b.logger.Debug("starting survey", logAttrNodeID(st.NodeID))
+		b.cfg.Logger.Debug("starting survey", logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: publish.SurveyActivityID,
 			To:         st.NodeID,
@@ -808,21 +879,21 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 		// survey waiting for a message response, nothing to do
 		b.surveyDue = st.NextDue
 	case *publish.StateSurveyFinished[K, N]:
-		// the region has been surveyed, so publish every key inside it. The survey has released its
-		// query and rescheduled the region, so it must be advanced again to report when the next
-		// region falls due.
+		// the region has been surveyed, so hold it for publishing. The survey has released its query
+		// and rescheduled the region, so it must be advanced again to report when the next region
+		// falls due.
 		b.surveyDue = time.Time{}
 		b.pollAgain = true
-		b.startRegionPublish(st.Prefix, st.Nodes)
+		b.holdRegion(st.Prefix, st.Nodes)
 	case *publish.StateSurveyTimeout:
 		// the region has been rescheduled, so the survey must be advanced again to report when the
 		// next region falls due
-		b.logger.Debug("survey timed out", slog.String("prefix", string(st.Prefix)))
+		b.cfg.Logger.Debug("survey timed out", slog.String("prefix", string(st.Prefix)))
 		b.pollAgain = true
 	case *publish.StateSurveyFailure:
 		// the region has been rescheduled, so the survey must be advanced again to report when the
 		// next region falls due
-		b.logger.Warn("survey failure", slog.String("prefix", string(st.Prefix)), logAttrError(st.Error))
+		b.cfg.Logger.Warn("survey failure", slog.String("prefix", string(st.Prefix)), logAttrError(st.Error))
 		b.pollAgain = true
 	case *publish.StateSurveyIdle:
 		// no region is due to be surveyed, nothing to do
@@ -834,36 +905,20 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 	return nil, false
 }
 
-// startRegionPublish begins a region publish for every provided key inside the surveyed region
-// named by prefix, storing each with the nodes found there. It does nothing when region publishing
-// is disabled, the region holds no nodes, or the region contains no provided key.
-func (b *PublishBehaviour[K, N, M]) startRegionPublish(region bitstr.Key, nodes []N) {
+// holdRegion holds a surveyed region in the pending slot so it is published once the active slot is
+// free.
+func (b *PublishBehaviour[K, N, M]) holdRegion(region bitstr.Key, nodes []N) {
 	// region publishing needs a keystore to enumerate keys and a way to build their records
-	if b.keystore == nil || b.recordSource == nil {
+	if b.cfg.Keystore == nil || b.cfg.RecordSource == nil {
 		return
 	}
-	// a region with no nodes can store nothing
 	if len(nodes) == 0 {
 		return
 	}
-	keys := slices.Collect(b.keystore.KeysUnder(region))
-	if len(keys) == 0 {
-		return
-	}
-	// the region id is derived from the prefix so it is stable and unique across regions
-	regionID := coordt.ActivityID("region-" + string(region))
-	rpCfg := publish.DefaultRegionPublishConfig()
-	rpCfg.Tracer = b.tracer
-	rpCfg.Replication = b.regionReplication
-	rpCfg.MaxInFlight = b.regionMaxInFlight
 
-	rp, err := publish.NewRegionPublish(regionID, keys, nodes, rpCfg)
-	if err != nil {
-		b.logger.Warn("failed to start region publish", slog.String("prefix", string(region)), logAttrError(err))
-		return
-	}
-	b.regions[regionID] = rp
-	// the region step in Perform starts the first key
+	b.pendingPrefix = region
+	b.pendingNodes = nodes
+	b.havePending = true
 }
 
 // A PublishWaiter implements [QueryMonitor] for publishes
