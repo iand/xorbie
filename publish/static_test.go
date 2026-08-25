@@ -259,7 +259,7 @@ func TestStaticFailsWhenLastNodeRequestTimesOut(t *testing.T) {
 }
 
 // TestStaticFailsWhenOperationTimesOut checks that a static publish fails, wrapping [ErrTimeout],
-// once the whole operation passes its deadline even while a request has yet to.
+// once the whole operation passes its deadline, ahead of reaping the request that shares it.
 func TestStaticFailsWhenOperationTimesOut(t *testing.T) {
 	ctx := context.Background()
 	now := epoch

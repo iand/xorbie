@@ -21,8 +21,9 @@ import (
 //
 // The state machine expects to be notified of the outcome of each store with the
 // [EventPublishStoreRecordSuccess] or [EventPublishStoreRecordFailure] events. A store
-// request is given [StaticConfig.RequestTimeout] to complete and the whole operation is
-// given [StaticConfig.Timeout]. A node that fails or whose request deadline passes is dropped
+// request is given [StaticConfig.RequestTimeout] to complete, but never past the whole-operation
+// deadline, which is [StaticConfig.Timeout] from the first request. A node that fails or whose
+// request deadline passes is dropped
 // and the state machine moves on to the next, so no single node ends the operation. While nodes
 // remain to try or requests are still outstanding it emits [StatePublishWaiting], reporting the
 // earliest deadline as the time it should next be advanced.
@@ -204,6 +205,11 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 		panic(fmt.Sprintf("unexpected event: %T", ev))
 	}
 
+	// The whole-operation deadline ends the operation while work is still outstanding.
+	if !f.deadline.IsZero() && now.After(f.deadline) && (len(f.waiting) > 0 || len(f.todo) > 0) {
+		return f.fail(ErrTimeout)
+	}
+
 	// A request whose deadline passes drops its node rather than ending the operation, since only
 	// the quorum, not every node, has to store the record.
 	for k, w := range f.waiting {
@@ -218,17 +224,12 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 		return f.finished()
 	}
 
-	// The whole-operation deadline ends the operation while work is still outstanding.
-	if !f.deadline.IsZero() && now.After(f.deadline) && (len(f.waiting) > 0 || len(f.todo) > 0) {
-		return f.fail(ErrTimeout)
-	}
-
 	for k, n := range f.todo {
 		delete(f.todo, k)
 		if f.deadline.IsZero() {
 			f.deadline = now.Add(f.cfg.Timeout)
 		}
-		f.waiting[k] = storeWait[N]{node: n, deadline: now.Add(f.cfg.RequestTimeout)}
+		f.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(f.cfg.RequestTimeout), f.deadline)}
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
 			NodeID:     n,
