@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gonum.org/v1/gonum/mathext"
@@ -430,4 +431,51 @@ func TestOptimisticStoreRequestTimesOut(t *testing.T) {
 	require.True(t, ok, "state is %T", state)
 	require.ElementsMatch(t, []tiny.Node{a, b}, fState.Contacted)
 	require.ErrorIs(t, fState.Errors[second.String()].Err, ErrTimeout)
+}
+
+// TestOptimisticStoreDeadlineBoundedByOperation checks that a store request whose own timeout would
+// outlast the whole operation is reaped at the operation deadline instead, so the publish does not
+// wait past it.
+func TestOptimisticStoreDeadlineBoundedByOperation(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultOptimisticConfig()
+	cfg.ReplicationFactor = 2
+	cfg.RequestConcurrency = 1
+	cfg.Timeout = 3 * time.Minute
+	// the request timeout alone would outlast the operation, so the operation deadline must bound it
+	cfg.RequestTimeout = time.Hour
+
+	target := tiny.Key(0)
+	seed := tiny.NewNode(40)
+	a := tiny.NewNode(4)
+	b := tiny.NewNode(8)
+
+	msg := tiny.Message{Content: "store this"}
+	sm, err := NewOptimistic(tiny.NewNode(0), testActivityID, msg, []tiny.Node{seed}, 64, cfg)
+	require.NoError(t, err)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// the seed reports two nodes that satisfy the set threshold, so the walk is abandoned and the
+	// record is stored with them
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      seed,
+		CloserNodes: []tiny.Node{a, b},
+	})
+	require.IsType(t, &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+	state = sm.Advance(ctx, now, &EventPublishPoll{})
+	require.IsType(t, &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+
+	// past the operation deadline, but well before the request timeout, both outstanding stores are
+	// dropped as timed out and the publish finishes reporting them
+	state = sm.Advance(ctx, now.Add(cfg.Timeout).Add(1), &EventPublishPoll{})
+
+	fState, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.ElementsMatch(t, []tiny.Node{a, b}, fState.Contacted)
+	require.ErrorIs(t, fState.Errors[a.String()].Err, ErrTimeout)
+	require.ErrorIs(t, fState.Errors[b.String()].Err, ErrTimeout)
 }

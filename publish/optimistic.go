@@ -35,7 +35,8 @@ type OptimisticConfig struct {
 	// longer.
 	SetStrictness float64
 
-	// Timeout is the maximum time to allow for the walk.
+	// Timeout is the maximum time to allow for the whole publish, covering both the walk and the
+	// stores that interleave with and follow it.
 	Timeout time.Duration
 
 	// RequestConcurrency is the maximum number of concurrent requests the walk may have in flight.
@@ -155,7 +156,8 @@ func DefaultOptimisticConfig() *OptimisticConfig {
 //
 // Once the walk has ended, by exhaustion or by the set threshold, every node among the closest
 // that has not already been asked is asked in turn. A store request is given
-// [OptimisticConfig.RequestTimeout] to complete; a request whose deadline passes counts the node
+// [OptimisticConfig.RequestTimeout] to complete, but never past the whole-operation deadline, which
+// is [OptimisticConfig.Timeout] from the start; a request whose deadline passes counts the node
 // as failed. When no store is outstanding the machine emits [StatePublishFinished], reporting every
 // node asked to store the record and the error for any that failed. Whether the number that stored
 // the record is enough is left to the caller.
@@ -215,6 +217,9 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 
 	// started records whether the operation has begun
 	started bool
+
+	// deadline is the time the whole operation expires at, set when it starts.
+	deadline time.Time
 
 	// failErr is the error the operation failed with, nil until it fails
 	failErr error
@@ -320,6 +325,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 	case *EventPublishStart[K, N]:
 		o.started = true
 		o.walking = true
+		o.deadline = now.Add(o.cfg.Timeout)
 		o.target = ev.Target
 		o.discover(o.seeds)
 
@@ -400,7 +406,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 
 	for k, n := range o.todo {
 		delete(o.todo, k)
-		o.waiting[k] = storeWait[N]{node: n, deadline: now.Add(o.cfg.RequestTimeout)}
+		o.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(o.cfg.RequestTimeout), o.deadline)}
 		o.contacted = append(o.contacted, n)
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: o.activityID,

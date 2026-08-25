@@ -100,6 +100,43 @@ func TestFollowUpStoreRequestTimesOut(t *testing.T) {
 	require.ErrorIs(t, st.Errors[a.String()].Err, ErrTimeout)
 }
 
+// TestFollowUpStoreDeadlineBoundedByOperation checks that a store request whose own timeout would
+// outlast the whole operation is reaped at the operation deadline instead, so the publish does not
+// wait past it.
+func TestFollowUpStoreDeadlineBoundedByOperation(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultFollowUpConfig()
+	cfg.Timeout = 3 * time.Minute
+	// the request timeout alone would outlast the operation, so the operation deadline must bound it
+	cfg.RequestTimeout = time.Hour
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(4)
+
+	sm := newFollowUpTest(t, cfg, a)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// the query settles on the one node, which the second phase asks to store the record
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      a,
+		CloserNodes: []tiny.Node{a},
+	})
+	require.IsType(t, &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+
+	// past the operation deadline, but well before the request timeout, the node is dropped as
+	// timed out and the publish finishes reporting it
+	state = sm.Advance(ctx, now.Add(cfg.Timeout).Add(1), &EventPublishPoll{})
+
+	st, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.ElementsMatch(t, []tiny.Node{a}, st.Contacted)
+	require.ErrorIs(t, st.Errors[a.String()].Err, ErrTimeout)
+}
+
 // TestFollowUpReportsIdleBeforeStarted checks that a follow up publish polled before it has
 // been given a target reports that it has nothing to do.
 func TestFollowUpReportsIdleBeforeStarted(t *testing.T) {

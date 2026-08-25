@@ -26,9 +26,10 @@ import (
 //
 // The state machine expects to be notified of the outcome of each store with the
 // [EventPublishStoreRecordSuccess] or [EventPublishStoreRecordFailure] events. A store
-// request is given [FollowUpConfig.RequestTimeout] to complete; a request whose deadline
-// passes counts the node as failed. While the state machine is waiting in either phase, and
-// has nothing it can hand out, it emits [StatePublishWaiting].
+// request is given [FollowUpConfig.RequestTimeout] to complete, but never past the whole-operation
+// deadline, which is [FollowUpConfig.Timeout] from the start; a request whose deadline passes
+// counts the node as failed. While the state machine is waiting in either phase, and has nothing
+// it can hand out, it emits [StatePublishWaiting].
 //
 // Once no node is outstanding the state machine emits [StatePublishFinished], reporting
 // every node contacted in the second phase and the error for any that failed. The nodes
@@ -47,6 +48,9 @@ type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 
 	// cfg is a copy of the configuration supplied to the FollowUp
 	cfg FollowUpConfig
+
+	// deadline is the time the whole operation expires at, set when it starts.
+	deadline time.Time
 
 	// qry is the find closer nodes query run in the first phase. It is nil before the operation
 	// starts and once the query has finished or timed out.
@@ -87,7 +91,8 @@ type FollowUpConfig struct {
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
 
-	// Timeout is the maximum time to allow for the find closer nodes query.
+	// Timeout is the maximum time to allow for the whole publish, covering both the find closer
+	// nodes query and the stores that follow it.
 	Timeout time.Duration
 
 	// RequestConcurrency is the maximum number of concurrent requests the query may have in flight.
@@ -179,6 +184,7 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 
 	switch ev := ev.(type) {
 	case *EventPublishStart[K, N]:
+		f.deadline = now.Add(f.cfg.Timeout)
 		iter := query.NewClosestNodesIter[K, N](ev.Target)
 
 		qryCfg := query.DefaultQueryConfig()
@@ -271,7 +277,7 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 
 	for k, n := range f.todo {
 		delete(f.todo, k)
-		f.waiting[k] = storeWait[N]{node: n, deadline: now.Add(f.cfg.RequestTimeout)}
+		f.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(f.cfg.RequestTimeout), f.deadline)}
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
 			NodeID:     n,
