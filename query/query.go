@@ -406,6 +406,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 						ActivityID: q.id,
 						Stats:      q.stats,
 						Target:     q.target,
+						Deadline:   deadline,
 					}
 				} else {
 					returnState = &StateQuerySendMessage[K, N, M]{
@@ -413,6 +414,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 						ActivityID: q.id,
 						Stats:      q.stats,
 						Message:    q.msg,
+						Deadline:   deadline,
 					}
 				}
 				return true
@@ -606,8 +608,9 @@ type StateQueryFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 // StateQueryFindCloser indicates that the [Query] wants to send a find closer nodes message to a node.
 type StateQueryFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
-	Target     K // the key that the query wants to find closer nodes for
-	NodeID     N // the node to send the message to
+	Target     K         // the key that the query wants to find closer nodes for
+	NodeID     N         // the node to send the message to
+	Deadline   time.Time // the time by which the request should complete
 	Stats      QueryStats
 }
 
@@ -616,6 +619,7 @@ type StateQuerySendMessage[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]
 	ActivityID coordt.ActivityID
 	NodeID     N // the node to send the message to
 	Message    M
+	Deadline   time.Time // the time by which the request should complete
 	Stats      QueryStats
 }
 

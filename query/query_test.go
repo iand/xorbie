@@ -81,6 +81,7 @@ func TestQueryMessagesNode(t *testing.T) {
 	require.Equal(t, activityID, st.ActivityID)
 	require.Equal(t, a, st.NodeID)
 	require.True(t, key.Equal(target, st.Target))
+	require.Equal(t, now.Add(cfg.RequestTimeout), st.Deadline)
 	require.Equal(t, now, st.Stats.Start)
 	require.Equal(t, 1, st.Stats.Requests)
 	require.Equal(t, 0, st.Stats.Success)
@@ -91,6 +92,29 @@ func TestQueryMessagesNode(t *testing.T) {
 	stw := state.(*StateQueryWaitingWithCapacity)
 	require.Equal(t, 1, stw.Stats.Requests)
 	require.Equal(t, 0, st.Stats.Success)
+}
+
+// TestQuerySendMessageCarriesDeadline checks that the send message state reports the deadline the
+// request should complete by.
+func TestQuerySendMessageCarriesDeadline(t *testing.T) {
+	ctx := context.Background()
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100)
+	now := epoch
+
+	iter := NewClosestNodesIter[tiny.Key, tiny.Node](target)
+	cfg := DefaultQueryConfig()
+
+	self := tiny.NewNode(0)
+	msg := tiny.Message{Content: "store this"}
+	qry, err := NewQuery[tiny.Key, tiny.Node, tiny.Message](self, coordt.ActivityID("test"), target, msg, iter, []tiny.Node{a}, cfg)
+	require.NoError(t, err)
+
+	state := qry.Advance(ctx, now, &EventQueryPoll{})
+	st, ok := state.(*StateQuerySendMessage[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), st.Deadline)
 }
 
 func TestQueryFindCloserNearest(t *testing.T) {
