@@ -464,21 +464,14 @@ func (s *Survey[K, N]) advanceQuery(ctx context.Context, now time.Time, qev quer
 			Nodes:  st.ClosestNodes,
 			Stats:  st.Stats,
 		}
+	case *query.StateQueryTimeout:
+		span.SetAttributes(attribute.String("out_state", "StateSurveyTimeout"))
+		s.counterTimeout.Add(ctx, 1)
+		s.clearQuery()
+		return &StateSurveyTimeout{Prefix: region, Stats: st.Stats}
 	case *query.StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			span.SetAttributes(attribute.String("out_state", "StateSurveyTimeout"))
-			s.counterTimeout.Add(ctx, 1)
-			s.clearQuery()
-			return &StateSurveyTimeout{Prefix: region, Stats: st.Stats}
-		}
 		return &StateSurveyWaiting{Stats: st.Stats, NextDue: earlier(st.NextDue, st.Deadline)}
 	case *query.StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			span.SetAttributes(attribute.String("out_state", "StateSurveyTimeout"))
-			s.counterTimeout.Add(ctx, 1)
-			s.clearQuery()
-			return &StateSurveyTimeout{Prefix: region, Stats: st.Stats}
-		}
 		return &StateSurveyWaiting{Stats: st.Stats, NextDue: earlier(st.NextDue, st.Deadline)}
 	default:
 		panic(fmt.Sprintf("unexpected state: %T", st))

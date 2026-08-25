@@ -242,23 +242,15 @@ func (p *Pool[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qry *Qu
 			Target:       st.Target,
 			ClosestNodes: st.ClosestNodes,
 		}, true
+	case *StateQueryTimeout:
+		p.removeQuery(qry.id)
+		return &StatePoolQueryTimeout{
+			ActivityID: st.ActivityID,
+			Stats:      st.Stats,
+		}, true
 	case *StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			p.removeQuery(qry.id)
-			return &StatePoolQueryTimeout{
-				ActivityID: st.ActivityID,
-				Stats:      st.Stats,
-			}, true
-		}
 		p.queriesInFlight++
 	case *StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			p.removeQuery(qry.id)
-			return &StatePoolQueryTimeout{
-				ActivityID: st.ActivityID,
-				Stats:      st.Stats,
-			}, true
-		}
 		p.queriesInFlight++
 	}
 	return nil, false

@@ -365,31 +365,21 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 			Target:       st.Target,
 			ClosestNodes: st.ClosestNodes,
 		}
-	case *query.StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			b.counterFindFailed.Add(ctx, 1)
-			b.counterFailed.Add(ctx, 1)
-			span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
-			b.qry = nil
-			return &StateBootstrapTimeout{
-				Stats: st.Stats,
-			}
+	case *query.StateQueryTimeout:
+		b.counterFindFailed.Add(ctx, 1)
+		b.counterFailed.Add(ctx, 1)
+		span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
+		b.qry = nil
+		return &StateBootstrapTimeout{
+			Stats: st.Stats,
 		}
+	case *query.StateQueryWaitingAtCapacity:
 		span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
 		return &StateBootstrapWaiting{
 			Stats:   st.Stats,
 			NextDue: earlier(st.NextDue, st.Deadline),
 		}
 	case *query.StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			b.counterFindFailed.Add(ctx, 1)
-			b.counterFailed.Add(ctx, 1)
-			span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
-			b.qry = nil
-			return &StateBootstrapTimeout{
-				Stats: st.Stats,
-			}
-		}
 		span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
 		return &StateBootstrapWaiting{
 			Stats:   st.Stats,

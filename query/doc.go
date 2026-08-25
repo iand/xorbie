@@ -39,12 +39,15 @@ unresponsive, which frees a concurrency slot. [QueryConfig.Concurrency] bounds
 how many requests may be in flight at once.
 
 [QueryConfig.RequestTimeout] bounds a single request, and the query enforces it
-by marking the node unresponsive. [QueryConfig.Timeout] bounds the whole query,
-is set when the first node is contacted, and is only reported: the query keeps
-running past it and the caller decides what running out of time means.
+by marking the node unresponsive. [QueryConfig.Timeout] bounds the whole query
+and is set when the first node is contacted. Once it passes while the query is
+still running, the query stops and reports [StateQueryTimeout], treating its
+in-flight requests as failed.
 
 A finished query is sticky. Once it has settled on its result, every later
-Advance returns the same [StateQueryFinished] carrying the same nodes.
+Advance returns the same [StateQueryFinished] carrying the same nodes. A query
+that stops on its deadline is sticky in the same way, returning the same
+[StateQueryTimeout].
 
 # Pool
 

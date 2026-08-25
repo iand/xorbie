@@ -114,11 +114,11 @@ func DefaultQueryConfig() *QueryConfig {
 // before the event, so every later advance returns the same [StateQueryFinished] carrying the
 // same nodes.
 //
-// Two deadlines apply and the query treats them differently. [QueryConfig.RequestTimeout]
-// bounds a single request and the query enforces it itself by marking the node unresponsive.
-// [QueryConfig.Timeout] bounds the whole query, is set when the first node is contacted, and
-// is only reported: the query keeps running past it and the caller decides what running out
-// of time means.
+// Two deadlines apply and the query enforces both. [QueryConfig.RequestTimeout] bounds a single
+// request, which the query enforces by marking the node unresponsive. [QueryConfig.Timeout] bounds
+// the whole query and is set when the first node is contacted; once it passes while the query is
+// still running, the query stops and reports [StateQueryTimeout], treating its in-flight requests
+// as failed. Timing out is sticky in the same way finishing is.
 //
 // The node the query is running on is excluded throughout, both from the seed set and from
 // the closer nodes carried by any response.
@@ -166,6 +166,10 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// tested before the incoming event, so a finished query reports the same result on every
 	// later advance.
 	finished bool
+
+	// timedOut indicates that the query stopped because it passed its own deadline while still
+	// running, so every later advance reports the same [StateQueryTimeout].
+	timedOut bool
 
 	// deadline is the time by which the query must have completed. It is set when the
 	// query contacts its first node. The query reports it in its waiting states but does
@@ -283,6 +287,12 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	}()
 
 	if q.finished {
+		if q.timedOut {
+			return &StateQueryTimeout{
+				ActivityID: q.id,
+				Stats:      q.stats,
+			}
+		}
 		return &StateQueryFinished[K, N]{
 			ActivityID:   q.id,
 			Stats:        q.stats,
@@ -310,6 +320,15 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	default:
 		panic(fmt.Sprintf("unexpected event: %T", tev))
+	}
+
+	if !q.deadline.IsZero() && now.After(q.deadline) {
+		q.markFinished(ctx, now)
+		q.timedOut = true
+		return &StateQueryTimeout{
+			ActivityID: q.id,
+			Stats:      q.stats,
+		}
 	}
 
 	// count number of successes in the order of the iteration
@@ -605,6 +624,13 @@ type StateQueryFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 	ClosestNodes []N // the nodes the query settled on: the closest to the target, or a coverage query's region members
 }
 
+// StateQueryTimeout indicates that the [Query] stopped because it passed its own deadline while
+// still running, so its in-flight requests are treated as failed and their errors go unreported.
+type StateQueryTimeout struct {
+	ActivityID coordt.ActivityID
+	Stats      QueryStats
+}
+
 // StateQueryFindCloser indicates that the [Query] wants to send a find closer nodes message to a node.
 type StateQueryFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
@@ -641,6 +667,7 @@ type StateQueryWaitingWithCapacity struct {
 
 // queryState() ensures that only [Query] states can be assigned to a QueryState.
 func (*StateQueryFinished[K, N]) queryState()       {}
+func (*StateQueryTimeout) queryState()              {}
 func (*StateQueryFindCloser[K, N]) queryState()     {}
 func (*StateQuerySendMessage[K, N, M]) queryState() {}
 func (*StateQueryWaitingAtCapacity) queryState()    {}

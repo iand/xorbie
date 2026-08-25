@@ -321,22 +321,16 @@ func (f *FollowUp[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev
 			Target:     st.Target,
 			Deadline:   earlier(now.Add(f.cfg.RequestTimeout), f.deadline),
 		}, true
+	case *query.StateQueryTimeout:
+		f.queryStats = st.Stats
+		f.qry = nil
+		return f.emptyFinished(), true
 	case *query.StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			f.queryStats = st.Stats
-			f.qry = nil
-			return f.emptyFinished(), true
-		}
 		return &StatePublishWaiting{
 			ActivityID: f.activityID,
 			NextDue:    earlier(st.NextDue, st.Deadline),
 		}, true
 	case *query.StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			f.queryStats = st.Stats
-			f.qry = nil
-			return f.emptyFinished(), true
-		}
 		return &StatePublishWaiting{
 			ActivityID: f.activityID,
 			NextDue:    earlier(st.NextDue, st.Deadline),

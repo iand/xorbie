@@ -318,16 +318,15 @@ func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev que
 			Target:       st.Target,
 			ClosestNodes: st.ClosestNodes,
 		}
-	case *query.StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			e.counterFindFailed.Add(ctx, 1, metric.WithAttributeSet(e.cplAttributeSet.Load().(attribute.Set)))
-			span.SetAttributes(attribute.String("out_state", "StateExploreTimeout"))
-			e.clearQuery()
-			return &StateExploreQueryTimeout{
-				Cpl:   e.qryCpl,
-				Stats: st.Stats,
-			}
+	case *query.StateQueryTimeout:
+		e.counterFindFailed.Add(ctx, 1, metric.WithAttributeSet(e.cplAttributeSet.Load().(attribute.Set)))
+		span.SetAttributes(attribute.String("out_state", "StateExploreTimeout"))
+		e.clearQuery()
+		return &StateExploreQueryTimeout{
+			Cpl:   e.qryCpl,
+			Stats: st.Stats,
 		}
+	case *query.StateQueryWaitingAtCapacity:
 		span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
 		return &StateExploreWaiting{
 			Cpl:     e.qryCpl,
@@ -335,15 +334,6 @@ func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev que
 			NextDue: earlier(st.NextDue, st.Deadline),
 		}
 	case *query.StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			e.counterFindFailed.Add(ctx, 1, metric.WithAttributeSet(e.cplAttributeSet.Load().(attribute.Set)))
-			span.SetAttributes(attribute.String("out_state", "StateExploreTimeout"))
-			e.clearQuery()
-			return &StateExploreQueryTimeout{
-				Cpl:   e.qryCpl,
-				Stats: st.Stats,
-			}
-		}
 		span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
 		return &StateExploreWaiting{
 			Cpl:     e.qryCpl,

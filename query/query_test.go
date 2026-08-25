@@ -108,13 +108,50 @@ func TestQuerySendMessageCarriesDeadline(t *testing.T) {
 
 	self := tiny.NewNode(0)
 	msg := tiny.Message{Content: "store this"}
-	qry, err := NewQuery[tiny.Key, tiny.Node, tiny.Message](self, coordt.ActivityID("test"), target, msg, iter, []tiny.Node{a}, cfg)
+	qry, err := NewQuery(self, coordt.ActivityID("test"), target, msg, iter, []tiny.Node{a}, cfg)
 	require.NoError(t, err)
 
 	state := qry.Advance(ctx, now, &EventQueryPoll{})
 	st, ok := state.(*StateQuerySendMessage[tiny.Key, tiny.Node, tiny.Message])
 	require.True(t, ok, "state is %T", state)
 	require.Equal(t, now.Add(cfg.RequestTimeout), st.Deadline)
+}
+
+// TestQueryTimesOutAtDeadline checks that a query passing its own deadline while still waiting for a
+// response stops and reports StateQueryTimeout, and that the timeout is sticky.
+func TestQueryTimesOutAtDeadline(t *testing.T) {
+	ctx := context.Background()
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100)
+	now := epoch
+
+	iter := NewClosestNodesIter[tiny.Key, tiny.Node](target)
+
+	cfg := DefaultQueryConfig()
+	cfg.Timeout = 3 * time.Minute
+	// the request outlives the query so it is still waiting when the query's own deadline passes
+	cfg.RequestTimeout = time.Hour
+
+	self := tiny.NewNode(0)
+	qry, err := NewFindCloserQuery[tiny.Key, tiny.Node, tiny.Message](self, coordt.ActivityID("test"), target, iter, []tiny.Node{a}, cfg)
+	require.NoError(t, err)
+
+	// the query contacts the seed, which starts its overall deadline
+	state := qry.Advance(ctx, now, &EventQueryPoll{})
+	require.IsType(t, &StateQueryFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// before the deadline the query is still waiting for a response
+	state = qry.Advance(ctx, now.Add(cfg.Timeout-time.Second), &EventQueryPoll{})
+	require.IsType(t, &StateQueryWaitingWithCapacity{}, state)
+
+	// once the deadline passes the query stops and reports a timeout
+	state = qry.Advance(ctx, now.Add(cfg.Timeout).Add(1), &EventQueryPoll{})
+	require.IsType(t, &StateQueryTimeout{}, state)
+
+	// the timeout is sticky
+	state = qry.Advance(ctx, now.Add(cfg.Timeout).Add(1), &EventQueryPoll{})
+	require.IsType(t, &StateQueryTimeout{}, state)
 }
 
 func TestQueryFindCloserNearest(t *testing.T) {

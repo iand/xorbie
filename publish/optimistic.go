@@ -451,19 +451,13 @@ func (o *Optimistic[K, N, M]) advanceQuery(ctx context.Context, now time.Time, q
 			Target:     st.Target,
 			Deadline:   earlier(now.Add(o.cfg.RequestTimeout), o.deadline),
 		}, true
+	case *query.StateQueryTimeout:
+		o.endQuery(st.Stats)
 	case *query.StateQueryWaitingAtCapacity:
-		if now.After(st.Deadline) {
-			o.endQuery(st.Stats)
-			break
-		}
 		// the walk cannot be advanced, but a store may still be outstanding, so the time it
 		// could next be advanced is kept for the caller rather than returned here
 		o.nextDue = earlier(st.NextDue, st.Deadline)
 	case *query.StateQueryWaitingWithCapacity:
-		if now.After(st.Deadline) {
-			o.endQuery(st.Stats)
-			break
-		}
 		o.nextDue = earlier(st.NextDue, st.Deadline)
 	case *query.StateQueryFinished[K, N]:
 		o.discover(st.ClosestNodes)
