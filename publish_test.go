@@ -170,11 +170,14 @@ func TestPublishBehaviourStartsRegionKeys(t *testing.T) {
 	// the empty prefix names the whole region, so every stored key falls inside it
 	startRegion(b, "", region)
 
+	start := time.Now()
 	evs := PerformWhileReady(t, ctx, b)
 
 	perKey := map[tiny.Key][]tiny.Node{}
 	for _, oev := range sendMessages(evs) {
 		require.Equal(t, "region", oev.Message.Content)
+		require.False(t, oev.Deadline.IsZero(), "store message should carry a deadline")
+		require.True(t, oev.Deadline.After(start), "store message deadline should be in the future")
 		perKey[oev.Message.TargetKey] = append(perKey[oev.Message.TargetKey], oev.To)
 	}
 

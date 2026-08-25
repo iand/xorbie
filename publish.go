@@ -791,6 +791,7 @@ func (b *PublishBehaviour[K, N, M]) advanceRegion(ctx context.Context, now time.
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
 			Message:    st.Message,
+			Deadline:   st.Deadline,
 			Notify:     b,
 		}, true
 	case *publish.StateRegionWaiting:

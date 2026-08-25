@@ -211,6 +211,7 @@ func (rp *Region[K, N, M]) advancePool(ctx context.Context, now time.Time, ev Po
 				ActivityID: st.ActivityID,
 				NodeID:     st.NodeID,
 				Message:    st.Message,
+				Deadline:   st.Deadline,
 			}
 		case *StatePoolPublishFinished[K, N]:
 			i, ok := rp.childKey[st.ActivityID]
@@ -293,6 +294,7 @@ type StateRegionStoreRecord[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N
 	ActivityID coordt.ActivityID // the id of the per-key publish run that wants to send the message
 	NodeID     N                 // the node to send the message to
 	Message    M                 // the message that stores the key
+	Deadline   time.Time         // the time by which the request should complete
 }
 
 // StateRegionWaiting indicates that a [Region] can't hand out a store instruction, either

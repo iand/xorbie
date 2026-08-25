@@ -170,6 +170,19 @@ func TestRegionOffersEachKeyItsClosestNodes(t *testing.T) {
 	require.ElementsMatch(t, want, perKey[key])
 }
 
+// TestRegionStoreRecordCarriesDeadline checks that the store record state reports the deadline the
+// request should complete by, carried up from the per-key publish.
+func TestRegionStoreRecordCarriesDeadline(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	rp := newRegionTest(t, []tiny.Key{1}, []tiny.Node{tiny.NewNode(8)}, 1, 1)
+
+	st, ok := rp.Advance(ctx, now, &EventRegionPoll{}).(*StateRegionStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", st)
+	require.Equal(t, now.Add(DefaultStaticConfig().RequestTimeout), st.Deadline)
+}
+
 // TestRegionSmallerThanReplicationOffersEveryNode checks that a region holding fewer nodes than the
 // replication factor stores a key with every node it has.
 func TestRegionSmallerThanReplicationOffersEveryNode(t *testing.T) {
