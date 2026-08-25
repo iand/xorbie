@@ -277,11 +277,13 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 
 	for k, n := range f.todo {
 		delete(f.todo, k)
-		f.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(f.cfg.RequestTimeout), f.deadline)}
+		deadline := earlier(now.Add(f.cfg.RequestTimeout), f.deadline)
+		f.waiting[k] = storeWait[N]{node: n, deadline: deadline}
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
 			NodeID:     n,
 			Message:    f.msg,
+			Deadline:   deadline,
 		}
 	}
 
@@ -317,6 +319,7 @@ func (f *FollowUp[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev
 			ActivityID: f.activityID,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   earlier(now.Add(f.cfg.RequestTimeout), f.deadline),
 		}, true
 	case *query.StateQueryWaitingAtCapacity:
 		if now.After(st.Deadline) {

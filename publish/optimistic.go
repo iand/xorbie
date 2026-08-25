@@ -406,12 +406,14 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 
 	for k, n := range o.todo {
 		delete(o.todo, k)
-		o.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(o.cfg.RequestTimeout), o.deadline)}
+		deadline := earlier(now.Add(o.cfg.RequestTimeout), o.deadline)
+		o.waiting[k] = storeWait[N]{node: n, deadline: deadline}
 		o.contacted = append(o.contacted, n)
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: o.activityID,
 			NodeID:     n,
 			Message:    o.msg,
+			Deadline:   deadline,
 		}
 	}
 
@@ -447,6 +449,7 @@ func (o *Optimistic[K, N, M]) advanceQuery(ctx context.Context, now time.Time, q
 			ActivityID: o.activityID,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   earlier(now.Add(o.cfg.RequestTimeout), o.deadline),
 		}, true
 	case *query.StateQueryWaitingAtCapacity:
 		if now.After(st.Deadline) {

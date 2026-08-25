@@ -229,11 +229,13 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 		if f.deadline.IsZero() {
 			f.deadline = now.Add(f.cfg.Timeout)
 		}
-		f.waiting[k] = storeWait[N]{node: n, deadline: earlier(now.Add(f.cfg.RequestTimeout), f.deadline)}
+		deadline := earlier(now.Add(f.cfg.RequestTimeout), f.deadline)
+		f.waiting[k] = storeWait[N]{node: n, deadline: deadline}
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
 			NodeID:     n,
 			Message:    f.msg,
+			Deadline:   deadline,
 		}
 	}
 

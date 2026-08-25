@@ -100,6 +100,33 @@ func TestFollowUpStoreRequestTimesOut(t *testing.T) {
 	require.ErrorIs(t, st.Errors[a.String()].Err, ErrTimeout)
 }
 
+// TestFollowUpStatesCarryDeadline checks that the find closer and store record states each report
+// the deadline the request should complete by.
+func TestFollowUpStatesCarryDeadline(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultFollowUpConfig()
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(4)
+
+	sm := newFollowUpTest(t, cfg, a)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	fc, ok := state.(*StatePublishFindCloser[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), fc.Deadline)
+
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      a,
+		CloserNodes: []tiny.Node{a},
+	})
+	sr, ok := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), sr.Deadline)
+}
+
 // TestFollowUpStoreDeadlineBoundedByOperation checks that a store request whose own timeout would
 // outlast the whole operation is reaped at the operation deadline instead, so the publish does not
 // wait past it.

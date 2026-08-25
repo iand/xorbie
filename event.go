@@ -1,6 +1,8 @@
 package xorbie
 
 import (
+	"time"
+
 	"github.com/ipfs/go-libdht/kad"
 
 	"github.com/iand/xorbie/coordt"
@@ -69,6 +71,7 @@ type EventOutboundGetCloserNodes[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
 	To         N
 	Target     K
+	Deadline   time.Time
 	Notify     Notify[BehaviourEvent]
 }
 
@@ -80,6 +83,7 @@ type EventOutboundSendMessage[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K,
 	ActivityID coordt.ActivityID
 	To         N
 	Message    M
+	Deadline   time.Time
 	Notify     Notify[BehaviourEvent]
 }
 

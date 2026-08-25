@@ -725,6 +725,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 			Notify:     b,
 		}, true
 	case *publish.StatePoolStoreRecord[K, N, M]:
@@ -732,6 +733,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
 			Message:    st.Message,
+			Deadline:   st.Deadline,
 			Notify:     b,
 		}, true
 	case *publish.StatePoolPublishFinished[K, N]:

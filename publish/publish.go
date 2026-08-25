@@ -37,6 +37,7 @@ type StatePublishFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID // the id of the publish operation that wants to send the message
 	NodeID     N                 // the node to send the message to
 	Target     K                 // the key that the query wants to find closer nodes for
+	Deadline   time.Time         // the time by which the request should complete
 }
 
 // StatePublishStoreRecord indicates to the publish [Pool] or any other
@@ -46,6 +47,7 @@ type StatePublishStoreRecord[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, 
 	ActivityID coordt.ActivityID // the id of the publish operation that wants to send the message
 	NodeID     N                 // the node to send the message to
 	Message    M                 // the message the publish behaviour wants to send
+	Deadline   time.Time         // the time by which the request should complete
 }
 
 // StatePublishWaiting indicates that a [Publish] state machine is waiting

@@ -56,12 +56,15 @@ func TestPublishBehaviourContactsAllSeeds(t *testing.T) {
 		Notify:     NewPublishWaiter[tiny.Key, tiny.Node, tiny.Message](0),
 	})
 
+	start := time.Now()
 	evs := PerformWhileReady(t, ctx, b)
 
 	var contacted []tiny.Node
 	for _, ev := range evs {
 		if oev, ok := ev.(*EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]); ok {
 			contacted = append(contacted, oev.To)
+			require.False(t, oev.Deadline.IsZero(), "store message should carry a deadline")
+			require.True(t, oev.Deadline.After(start), "store message deadline should be in the future")
 		}
 	}
 

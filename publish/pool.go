@@ -329,6 +329,7 @@ func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Pu
 			ActivityID: st.ActivityID,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 		}, true
 	case *StatePublishWaiting:
 		// A waiting publish has no instruction for the caller, so it does not end the walk.
@@ -339,6 +340,7 @@ func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Pu
 			ActivityID: st.ActivityID,
 			NodeID:     st.NodeID,
 			Message:    st.Message,
+			Deadline:   st.Deadline,
 		}, true
 	case *StatePublishFinished[K, N]:
 		p.removePub(st.ActivityID)
@@ -371,6 +373,7 @@ type StatePoolFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID // the id of the publish operation that wants to send the message
 	Target     K                 // the key that the query wants to find closer nodes for
 	NodeID     N                 // the node to send the message to
+	Deadline   time.Time         // the time by which the request should complete
 }
 
 // StatePoolWaiting indicates that the publish [Pool] holds publishes but none of them had
@@ -386,6 +389,7 @@ type StatePoolStoreRecord[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 	ActivityID coordt.ActivityID // the id of the publish operation that wants to send the message
 	NodeID     N                 // the node to send the message to
 	Message    M                 // the message that should be sent to the remote node
+	Deadline   time.Time         // the time by which the request should complete
 }
 
 // StatePoolPublishFinished indicates that the publish operation with the id ActivityID has

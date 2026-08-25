@@ -208,6 +208,44 @@ func TestPoolFollowUpLifecycle(t *testing.T) {
 	require.Nil(t, p.pubIndex[activityID]) // should have been removed
 }
 
+// TestPoolCarriesDeadline checks that the request deadline survives the pool's translation of a
+// publish state into a pool state, on both the find closer and store record states.
+func TestPoolCarriesDeadline(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	msg := tiny.Message{Content: "store this"}
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100)
+	activityID := coordt.ActivityID("test")
+
+	wantDeadline := epoch.Add(cfg.FollowUp.RequestTimeout)
+
+	state := p.Advance(ctx, epoch, &EventPoolStartFollowUp[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: activityID,
+		Target:     target,
+		Message:    msg,
+		Seed:       []tiny.Node{a},
+	})
+	fc, ok := state.(*StatePoolFindCloser[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, wantDeadline, fc.Deadline)
+
+	// the node knows of no closer node, which ends the query and begins the store phase
+	state = p.Advance(ctx, epoch, &EventPoolGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+		ActivityID:  activityID,
+		Target:      target,
+		NodeID:      a,
+		CloserNodes: []tiny.Node{a},
+	})
+	sr, ok := state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, wantDeadline, sr.Deadline)
+}
+
 // TestPoolStopsNamedPublish checks that the pool delivers a stop to the publish the event
 // names and drops it once it reports that it failed.
 func TestPoolStopsNamedPublish(t *testing.T) {

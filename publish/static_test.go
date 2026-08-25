@@ -63,6 +63,22 @@ func TestStaticContactsEverySeedOnce(t *testing.T) {
 	require.IsType(t, &StatePublishWaiting{}, state)
 }
 
+// TestStaticStoreRecordCarriesDeadline checks that the store record state reports the deadline the
+// request should complete by.
+func TestStaticStoreRecordCarriesDeadline(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultStaticConfig()
+
+	sm := newStaticTestCfg(t, cfg, 1, tiny.NewNode(4))
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{})
+	st, ok := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), st.Deadline)
+}
+
 // TestStaticWaitingReportsEarliestDeadline checks that a static publish waiting on a store
 // record request reports that request's deadline as the time it should next be advanced.
 func TestStaticWaitingReportsEarliestDeadline(t *testing.T) {

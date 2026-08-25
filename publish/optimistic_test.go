@@ -433,6 +433,41 @@ func TestOptimisticStoreRequestTimesOut(t *testing.T) {
 	require.ErrorIs(t, fState.Errors[second.String()].Err, ErrTimeout)
 }
 
+// TestOptimisticStatesCarryDeadline checks that the find closer and store record states each report
+// the deadline the request should complete by.
+func TestOptimisticStatesCarryDeadline(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	cfg := DefaultOptimisticConfig()
+	cfg.ReplicationFactor = 2
+	cfg.RequestConcurrency = 1
+
+	target := tiny.Key(0)
+	seed := tiny.NewNode(40)
+	a := tiny.NewNode(4)
+	b := tiny.NewNode(8)
+
+	msg := tiny.Message{Content: "store this"}
+	sm, err := NewOptimistic(tiny.NewNode(0), testActivityID, msg, []tiny.Node{seed}, 64, cfg)
+	require.NoError(t, err)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	fc, ok := state.(*StatePublishFindCloser[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), fc.Deadline)
+
+	// the seed reports two nodes that satisfy the set threshold, so the walk is abandoned and the
+	// record is stored with them
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      seed,
+		CloserNodes: []tiny.Node{a, b},
+	})
+	sr, ok := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, now.Add(cfg.RequestTimeout), sr.Deadline)
+}
+
 // TestOptimisticStoreDeadlineBoundedByOperation checks that a store request whose own timeout would
 // outlast the whole operation is reaped at the operation deadline instead, so the publish does not
 // wait past it.
