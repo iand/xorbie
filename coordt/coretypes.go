@@ -99,10 +99,13 @@ func (NoMessage[K, N]) Target() K {
 func (NoMessage[K, N]) CloserNodes() []N { return nil }
 
 type Router[K kad.Key[K], N kad.NodeID[K], M Message[K, N]] interface {
-	// SendMessage attempts to send a request to another node. This method blocks until a response is received or an error is encountered.
-	SendMessage(ctx context.Context, to N, req M) (M, error)
+	// SendMessage attempts to send a request to another node, returning when a response is
+	// received or an error is encountered. deadline is the time by which the request should
+	// complete, or the zero time to impose none.
+	SendMessage(ctx context.Context, to N, req M, deadline time.Time) (M, error)
 
-	// GetClosestNodes attempts to send a request to another node asking it for nodes that it considers to be
-	// closest to the target key.
-	GetClosestNodes(ctx context.Context, to N, target K) ([]N, error)
+	// GetClosestNodes attempts to send a request to another node asking it for the nodes it
+	// considers closest to the target key. deadline is the time by which the request should
+	// complete, or the zero time to impose none.
+	GetClosestNodes(ctx context.Context, to N, target K, deadline time.Time) ([]N, error)
 }

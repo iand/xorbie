@@ -877,6 +877,7 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 			ActivityID: publish.SurveyActivityID,
 			To:         st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 			Notify:     b,
 		}, true
 	case *publish.StateSurveyWaiting:

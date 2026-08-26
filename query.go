@@ -474,6 +474,7 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 			Notify:     p,
 		}, true
 	case *query.StatePoolSendMessage[K, N, M]:
@@ -481,6 +482,7 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
 			Message:    st.Message,
+			Deadline:   st.Deadline,
 			Notify:     p,
 		}, true
 	case *query.StatePoolWaitingAtCapacity:

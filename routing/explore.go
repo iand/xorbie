@@ -308,6 +308,7 @@ func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev que
 			Stats:      st.Stats,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 		}
 	case *query.StateQueryFinished[K, N]:
 		span.SetAttributes(attribute.String("out_state", "StateExploreFinished"))
@@ -365,8 +366,9 @@ type StateExploreIdle struct {
 type StateExploreFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	Cpl        int // the cpl being explored
 	ActivityID coordt.ActivityID
-	Target     K // the key that the query wants to find closer nodes for
-	NodeID     N // the node to send the message to
+	Target     K         // the key that the query wants to find closer nodes for
+	NodeID     N         // the node to send the message to
+	Deadline   time.Time // the time by which the request should complete
 	Stats      query.QueryStats
 }
 

@@ -69,11 +69,11 @@ type promptRouter struct{}
 
 var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*promptRouter)(nil)
 
-func (r *promptRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message) (tiny.Message, error) {
+func (r *promptRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
 	return tiny.Message{}, nil
 }
 
-func (r *promptRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key) ([]tiny.Node, error) {
+func (r *promptRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
 	return nil, nil
 }
 
@@ -138,12 +138,12 @@ type blockingRouter struct {
 
 var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*blockingRouter)(nil)
 
-func (r *blockingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message) (tiny.Message, error) {
+func (r *blockingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
 	<-r.release
 	return tiny.Message{}, nil
 }
 
-func (r *blockingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key) ([]tiny.Node, error) {
+func (r *blockingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
 	<-r.release
 	return nil, nil
 }

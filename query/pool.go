@@ -225,6 +225,7 @@ func (p *Pool[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qry *Qu
 			Stats:      st.Stats,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 		}, true
 	case *StateQuerySendMessage[K, N, M]:
 		p.queriesInFlight++
@@ -233,6 +234,7 @@ func (p *Pool[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qry *Qu
 			Stats:      st.Stats,
 			NodeID:     st.NodeID,
 			Message:    st.Message,
+			Deadline:   st.Deadline,
 		}, true
 	case *StateQueryFinished[K, N]:
 		p.removeQuery(qry.id)
@@ -351,8 +353,9 @@ type StatePoolIdle struct {
 // StatePoolFindCloser indicates that a pool query wants to send a find closer nodes message to a node.
 type StatePoolFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
-	Target     K // the key that the query wants to find closer nodes for
-	NodeID     N // the node to send the message to
+	Target     K         // the key that the query wants to find closer nodes for
+	NodeID     N         // the node to send the message to
+	Deadline   time.Time // the time by which the request should complete
 	Stats      QueryStats
 }
 
@@ -361,6 +364,7 @@ type StatePoolSendMessage[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 	ActivityID coordt.ActivityID
 	NodeID     N // the node to send the message to
 	Message    M
+	Deadline   time.Time // the time by which the request should complete
 	Stats      QueryStats
 }
 

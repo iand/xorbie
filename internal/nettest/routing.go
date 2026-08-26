@@ -107,7 +107,7 @@ func (r *Router[K, N, M]) AddToPeerStore(ctx context.Context, id N) error {
 	return nil
 }
 
-func (r *Router[K, N, M]) SendMessage(ctx context.Context, to N, req M) (M, error) {
+func (r *Router[K, N, M]) SendMessage(ctx context.Context, to N, req M, deadline time.Time) (M, error) {
 	if err := r.dial(ctx, to); err != nil {
 		var zero M
 		return zero, fmt.Errorf("dial: %w", err)
@@ -116,8 +116,8 @@ func (r *Router[K, N, M]) SendMessage(ctx context.Context, to N, req M) (M, erro
 	return r.top.RouteMessage(ctx, r.self, to, req)
 }
 
-func (r *Router[K, N, M]) GetClosestNodes(ctx context.Context, to N, target K) ([]N, error) {
-	resp, err := r.SendMessage(ctx, to, r.top.proto.FindRequest(target))
+func (r *Router[K, N, M]) GetClosestNodes(ctx context.Context, to N, target K, deadline time.Time) ([]N, error) {
+	resp, err := r.SendMessage(ctx, to, r.top.proto.FindRequest(target), deadline)
 	if err != nil {
 		return nil, err
 	}

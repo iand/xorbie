@@ -327,12 +327,14 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 		return &StateProbeIdle{NextDue: p.nvl.nextDue()}
 	}
 
-	p.nvl.MarkOngoing(next.NodeID, now.Add(p.cfg.Timeout))
+	deadline := now.Add(p.cfg.Timeout)
+	p.nvl.MarkOngoing(next.NodeID, deadline)
 
 	// Ask the node to find itself
 	p.counterChecksSent.Add(ctx, 1)
 	return &StateProbeConnectivityCheck[K, N]{
-		NodeID: next.NodeID,
+		NodeID:   next.NodeID,
+		Deadline: deadline,
 	}
 }
 
@@ -350,7 +352,8 @@ type ProbeState interface {
 // StateProbeConnectivityCheck indicates that the probe subsystem is waiting to send a connectivity check to a node.
 // A find node message should be sent to the node, with the target being the node's key.
 type StateProbeConnectivityCheck[K kad.Key[K], N kad.NodeID[K]] struct {
-	NodeID N // the node to send the message to
+	NodeID   N         // the node to send the message to
+	Deadline time.Time // the time by which the check must have drawn a response
 }
 
 // StateProbeIdle indicates that the probe state machine is not running any checks.

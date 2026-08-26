@@ -355,6 +355,7 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 			Stats:      st.Stats,
 			NodeID:     st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 		}
 	case *query.StateQueryFinished[K, N]:
 		span.SetAttributes(attribute.String("out_state", "StateBootstrapFinished"))
@@ -398,8 +399,9 @@ type BootstrapState interface {
 // StateBootstrapFindCloser indicates that the bootstrap query wants to send a find closer nodes message to a node.
 type StateBootstrapFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
-	Target     K // the key that the query wants to find closer nodes for
-	NodeID     N // the node to send the message to
+	Target     K         // the key that the query wants to find closer nodes for
+	NodeID     N         // the node to send the message to
+	Deadline   time.Time // the time by which the request should complete
 	Stats      query.QueryStats
 }
 

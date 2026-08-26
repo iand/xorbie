@@ -461,7 +461,7 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 		if cmd.Notify == nil {
 			break
 		}
-		nodes, err := h.rtr.GetClosestNodes(ctx, h.self, cmd.Target)
+		nodes, err := h.rtr.GetClosestNodes(ctx, h.self, cmd.Target, cmd.Deadline)
 		if err != nil {
 			cmd.Notify.Notify(ctx, &EventGetCloserNodesFailure[K, N]{
 				ActivityID: cmd.ActivityID,
@@ -482,7 +482,7 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 		if cmd.Notify == nil {
 			break
 		}
-		resp, err := h.rtr.SendMessage(ctx, h.self, cmd.Message)
+		resp, err := h.rtr.SendMessage(ctx, h.self, cmd.Message, cmd.Deadline)
 		if err != nil {
 			cmd.Notify.Notify(ctx, &EventSendMessageFailure[K, N, M]{
 				ActivityID: cmd.ActivityID,

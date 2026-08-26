@@ -270,15 +270,17 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 		return &StateIncludeIdle{}
 	}
 
+	deadline := now.Add(in.cfg.Timeout)
 	in.checks[key.HexString(candidate.Key())] = check[K, N]{
 		NodeID:   candidate,
-		Deadline: now.Add(in.cfg.Timeout),
+		Deadline: deadline,
 	}
 
 	// Ask the node to find itself
 	in.counterChecksSent.Add(ctx, 1)
 	return &StateIncludeConnectivityCheck[K, N]{
-		NodeID: candidate,
+		NodeID:   candidate,
+		Deadline: deadline,
 	}
 }
 
@@ -358,7 +360,8 @@ type IncludeState interface {
 // StateIncludeConnectivityCheck indicates that an [Include] is waiting to send a connectivity check to a node.
 // A find node message should be sent to the node, with the target being the node's key.
 type StateIncludeConnectivityCheck[K kad.Key[K], N kad.NodeID[K]] struct {
-	NodeID N // the node to send the message to
+	NodeID   N         // the node to send the message to
+	Deadline time.Time // the time by which the check must have drawn a response
 }
 
 // StateIncludeIdle indicates that an [Include] is not peforming any work or waiting for any responses..

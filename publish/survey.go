@@ -450,6 +450,7 @@ func (s *Survey[K, N]) advanceQuery(ctx context.Context, now time.Time, qev quer
 			ActivityID: st.ActivityID,
 			Target:     st.Target,
 			NodeID:     st.NodeID,
+			Deadline:   st.Deadline,
 			Stats:      st.Stats,
 		}
 	case *query.StateQueryFinished[K, N]:
@@ -543,8 +544,9 @@ type StateSurveyIdle struct {
 // StateSurveyFindCloser indicates that the survey's coverage query wants to send a find closer nodes message to a node.
 type StateSurveyFindCloser[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
-	Target     K // the key the query wants to find closer nodes for
-	NodeID     N // the node to send the message to
+	Target     K         // the key the query wants to find closer nodes for
+	NodeID     N         // the node to send the message to
+	Deadline   time.Time // the time by which the request should complete
 	Stats      query.QueryStats
 }
 

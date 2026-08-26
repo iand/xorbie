@@ -865,6 +865,7 @@ func (r *RoutingBehaviour[K, N]) advanceBootstrap(ctx context.Context, now time.
 			ActivityID: routing.BootstrapActivityID,
 			To:         st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 			Notify:     r,
 		}, true
 
@@ -915,6 +916,7 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 			ActivityID: routing.IncludeActivityID,
 			To:         st.NodeID,
 			Target:     st.NodeID.Key(),
+			Deadline:   st.Deadline,
 			Notify:     r,
 		}, true
 
@@ -964,6 +966,7 @@ func (r *RoutingBehaviour[K, N]) advanceProbe(ctx context.Context, now time.Time
 			ActivityID: routing.ProbeActivityID,
 			To:         st.NodeID,
 			Target:     st.NodeID.Key(),
+			Deadline:   st.Deadline,
 			Notify:     r,
 		}, true
 	case *routing.StateProbeNodeFailure[K, N]:
@@ -1016,6 +1019,7 @@ func (r *RoutingBehaviour[K, N]) advanceExplore(ctx context.Context, now time.Ti
 			ActivityID: routing.ExploreActivityID,
 			To:         st.NodeID,
 			Target:     st.Target,
+			Deadline:   st.Deadline,
 			Notify:     r,
 		}, true
 

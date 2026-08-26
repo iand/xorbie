@@ -321,13 +321,13 @@ type silentRouter struct {
 
 var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*silentRouter)(nil)
 
-func (r *silentRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message) (tiny.Message, error) {
+func (r *silentRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
 	r.record(to)
 	<-ctx.Done()
 	return tiny.Message{}, ctx.Err()
 }
 
-func (r *silentRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key) ([]tiny.Node, error) {
+func (r *silentRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
 	r.record(to)
 	<-ctx.Done()
 	return nil, ctx.Err()
@@ -479,20 +479,20 @@ type stallRouter struct {
 	stall tiny.Node
 }
 
-func (r *stallRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message) (tiny.Message, error) {
+func (r *stallRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
 	if to.Equal(r.stall) {
 		<-ctx.Done()
 		return tiny.Message{}, ctx.Err()
 	}
-	return r.Router.SendMessage(ctx, to, req)
+	return r.Router.SendMessage(ctx, to, req, deadline)
 }
 
-func (r *stallRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key) ([]tiny.Node, error) {
+func (r *stallRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
 	if to.Equal(r.stall) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return r.Router.GetClosestNodes(ctx, to, target)
+	return r.Router.GetClosestNodes(ctx, to, target, deadline)
 }
 
 // TestCoordinatorContinuesWhenPeerStalls checks that concurrent queries all finish when
@@ -694,17 +694,17 @@ type regionStore struct {
 
 var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*recordingRouter)(nil)
 
-func (r *recordingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message) (tiny.Message, error) {
+func (r *recordingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
 	if req.Content == regionRecordContent {
 		r.mu.Lock()
 		r.stores = append(r.stores, regionStore{key: req.TargetKey, to: to})
 		r.mu.Unlock()
 	}
-	return r.inner.SendMessage(ctx, to, req)
+	return r.inner.SendMessage(ctx, to, req, deadline)
 }
 
-func (r *recordingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key) ([]tiny.Node, error) {
-	return r.inner.GetClosestNodes(ctx, to, target)
+func (r *recordingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
+	return r.inner.GetClosestNodes(ctx, to, target, deadline)
 }
 
 func (r *recordingRouter) storedWith() map[tiny.Key][]tiny.Node {
