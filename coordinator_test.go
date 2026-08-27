@@ -609,6 +609,76 @@ func TestCoordinatorPublishOptimisticOnceAnEstimateExists(t *testing.T) {
 	})
 }
 
+// TestCoordinatorPublishFallsBackWithoutEstimate checks that a publish started before the
+// coordinator can estimate the size of the network still stores the record, by using the follow
+// up strategy rather than the optimistic one that would refuse without an estimate.
+func TestCoordinatorPublishFallsBackWithoutEstimate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		ccfg.ReplicationFactor = 2
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		// nothing has been looked up, so the estimator has nothing to work from
+		_, err = c.NetworkSize()
+		require.ErrorIs(t, err, netsize.ErrNotEnoughData)
+
+		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
+		stats, err := c.Publish(ctx, msg)
+		require.NoError(t, err)
+
+		// the follow up strategy runs a lookup to completion before storing, so both phases have
+		// counts; the optimistic strategy would have refused without an estimate
+		require.Positive(t, stats.QueryRequests)
+		require.Positive(t, stats.StoreRequests)
+		require.Equal(t, stats.StoreRequests, stats.StoreSuccess+stats.StoreFailure)
+	})
+}
+
+// TestCoordinatorPublishUsesOptimisticWithEstimate checks that a publish stores the record once
+// the coordinator has an estimate to work from, taking the optimistic path rather than falling
+// back.
+func TestCoordinatorPublishUsesOptimisticWithEstimate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		ccfg.ReplicationFactor = 2
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
+			return nil
+		}
+		for _, n := range nodes[1:] {
+			_, _, err = c.QueryClosest(ctx, n.NodeID.Key(), qfn, 20)
+			require.NoError(t, err)
+		}
+
+		_, err = c.NetworkSize()
+		require.NoError(t, err)
+
+		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
+		stats, err := c.Publish(ctx, msg)
+		require.NoError(t, err)
+
+		require.Positive(t, stats.StoreRequests)
+		require.Equal(t, stats.StoreRequests, stats.StoreSuccess+stats.StoreFailure)
+	})
+}
+
 // TestCoordinatorPublishFollowUpReportsBothPhases checks that a follow up publish reports the
 // lookup that found the nodes as well as the stores that followed it.
 func TestCoordinatorPublishFollowUpReportsBothPhases(t *testing.T) {

@@ -554,6 +554,18 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 	return closest, stats, err
 }
 
+// Publish stores msg with the nodes closest to its key, selecting the most efficient
+// strategy it can. It tries the optimistic strategy first and falls back to the follow up
+// strategy when the network size is not yet known. It returns when the publish has finished,
+// with the counts of what it did.
+func (c *Coordinator[K, N, M]) Publish(ctx context.Context, msg M) (coordt.PublishStats, error) {
+	stats, err := c.PublishOptimistic(ctx, msg)
+	if errors.Is(err, netsize.ErrNotEnoughData) {
+		return c.PublishFollowUp(ctx, msg)
+	}
+	return stats, err
+}
+
 // PublishFollowUp stores msg with the nodes closest to its key, waiting until the lookup for
 // that key has settled before following up by sending the message. It returns when the publish
 // has finished, with the counts of what it did.
