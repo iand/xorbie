@@ -740,7 +740,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			Notify:     b,
 		}, true
 	case *publish.StatePoolStoreRecord[K, N, M]:
-		b.cfg.Logger.Debug("publish storing record", logAttrActivityID(st.ActivityID), logAttrNodeID(st.NodeID))
+		b.cfg.Logger.Debug("publish storing record", logAttrActivityID(st.ActivityID), logAttrKey(st.Message.Target()), logAttrNodeID(st.NodeID))
 		return &EventOutboundSendMessage[K, N, M]{
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
