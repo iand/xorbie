@@ -343,6 +343,7 @@ func NewPublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		}
 
 		surveyCfg := publish.DefaultSurveyConfig()
+		surveyCfg.Logger = cfg.Logger
 		surveyCfg.Tracer = cfg.Tracer
 		surveyCfg.Meter = cfg.Meter
 		surveyCfg.Interval = cfg.SurveyInterval
@@ -876,6 +877,11 @@ func (b *PublishBehaviour[K, N, M]) promotePending() {
 
 	b.activeRegion = rp
 	b.activeRegionID = regionID
+	b.cfg.Logger.Debug("starting region publish",
+		slog.String("region", string(regionID)),
+		slog.Int("keys", len(keys)),
+		slog.Int("nodes", len(nodes)),
+	)
 	// the region step in the next poll starts the first key
 	b.pollAgain = true
 }
@@ -893,7 +899,7 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 	state := b.survey.Advance(ctx, now, ev)
 	switch st := state.(type) {
 	case *publish.StateSurveyFindCloser[K, N]:
-		b.cfg.Logger.Debug("starting survey", logAttrNodeID(st.NodeID))
+		b.cfg.Logger.Debug("survey querying node", logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: publish.SurveyActivityID,
 			To:         st.NodeID,
@@ -905,6 +911,14 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 		// survey waiting for a message response, nothing to do
 		b.surveyDue = st.NextDue
 	case *publish.StateSurveyFinished[K, N]:
+		b.cfg.Logger.Debug("survey finished",
+			slog.String("prefix", string(st.Prefix)),
+			slog.Int("nodes", len(st.Nodes)),
+			slog.Duration("elapsed", st.Stats.End.Sub(st.Stats.Start)),
+			slog.Int("requests", st.Stats.Requests),
+			slog.Int("failures", st.Stats.Failure),
+		)
+
 		// the region has been surveyed, so hold it for publishing. The survey has released its query
 		// and rescheduled the region, so it must be advanced again to report when the next region
 		// falls due.

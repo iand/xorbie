@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -104,6 +105,9 @@ type Survey[K kad.Key[K], N kad.NodeID[K]] struct {
 
 // SurveyConfig specifies optional configuration for a [Survey].
 type SurveyConfig struct {
+	// Logger is a structured logger that will be used when logging.
+	Logger *slog.Logger
+
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
 
@@ -129,6 +133,12 @@ type SurveyConfig struct {
 
 // Validate checks the configuration options and returns an error if any have invalid values.
 func (cfg *SurveyConfig) Validate() error {
+	if cfg.Logger == nil {
+		return &coordt.ConfigurationError{
+			Component: "SurveyConfig",
+			Err:       fmt.Errorf("logger must not be nil"),
+		}
+	}
 	if cfg.Tracer == nil {
 		return &coordt.ConfigurationError{
 			Component: "SurveyConfig",
@@ -178,6 +188,7 @@ func (cfg *SurveyConfig) Validate() error {
 // Options may be overridden before passing to [NewSurvey].
 func DefaultSurveyConfig() *SurveyConfig {
 	return &SurveyConfig{
+		Logger: slog.Default(),
 		Tracer: coordt.NoopTracer(),
 		Meter:  coordt.NoopMeter(),
 
@@ -407,6 +418,8 @@ func (s *Survey[K, N]) seedSchedule(now time.Time) {
 
 // startSurvey begins a coverage query for the region named by prefix.
 func (s *Survey[K, N]) startSurvey(ctx context.Context, now time.Time, region bitstr.Key) SurveyState {
+	s.cfg.Logger.Debug("starting survey", slog.String("prefix", string(region)))
+
 	target, err := s.targetFn(region)
 	if err != nil {
 		s.counterFailed.Add(ctx, 1)
