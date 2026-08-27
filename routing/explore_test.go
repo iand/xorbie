@@ -18,6 +18,12 @@ func TestExploreConfigValidate(t *testing.T) {
 		require.NoError(t, cfg.Validate())
 	})
 
+	t.Run("logger is not nil", func(t *testing.T) {
+		cfg := DefaultExploreConfig()
+		cfg.Logger = nil
+		require.Error(t, cfg.Validate())
+	})
+
 	t.Run("tracer is not nil", func(t *testing.T) {
 		cfg := DefaultExploreConfig()
 		cfg.Tracer = nil

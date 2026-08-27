@@ -438,6 +438,7 @@ func NewRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](self N, rt routing.Routi
 	var explore coordt.StateMachine[routing.ExploreEvent, routing.ExploreState]
 	if cfg.EnableExplore {
 		exploreCfg := routing.DefaultExploreConfig()
+		exploreCfg.Logger = cfg.Logger
 		exploreCfg.Tracer = cfg.Tracer
 		exploreCfg.Meter = cfg.Meter
 		exploreCfg.Timeout = cfg.ExploreTimeout
@@ -861,6 +862,7 @@ func (r *RoutingBehaviour[K, N]) advanceBootstrap(ctx context.Context, now time.
 	switch st := bstate.(type) {
 
 	case *routing.StateBootstrapFindCloser[K, N]:
+		r.cfg.Logger.Debug("asking for closer nodes", logAttrActivityID(routing.BootstrapActivityID), logAttrKey(st.Target), logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: routing.BootstrapActivityID,
 			To:         st.NodeID,
@@ -911,7 +913,7 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 	case *routing.StateIncludeConnectivityCheck[K, N]:
 		span.SetAttributes(attribute.String("out_event", "EventOutboundGetCloserNodes"))
 		// include wants to send a find node message to a node
-		r.cfg.Logger.Debug("starting connectivity check", logAttrNodeID(st.NodeID), "source", "include")
+		r.cfg.Logger.Debug("starting connectivity check", logAttrActivityID(routing.IncludeActivityID), logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: routing.IncludeActivityID,
 			To:         st.NodeID,
@@ -961,7 +963,7 @@ func (r *RoutingBehaviour[K, N]) advanceProbe(ctx context.Context, now time.Time
 	switch st := st.(type) {
 	case *routing.StateProbeConnectivityCheck[K, N]:
 		// include wants to send a find node message to a node
-		r.cfg.Logger.Debug("starting connectivity check", logAttrNodeID(st.NodeID), "source", "probe")
+		r.cfg.Logger.Debug("starting connectivity check", logAttrActivityID(routing.ProbeActivityID), logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: routing.ProbeActivityID,
 			To:         st.NodeID,
@@ -1014,7 +1016,7 @@ func (r *RoutingBehaviour[K, N]) advanceExplore(ctx context.Context, now time.Ti
 	switch st := bstate.(type) {
 
 	case *routing.StateExploreFindCloser[K, N]:
-		r.cfg.Logger.Debug("starting explore", slog.Int("cpl", st.Cpl), logAttrNodeID(st.NodeID))
+		r.cfg.Logger.Debug("asking for closer nodes", "source", "explore", logAttrKey(st.Target), logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
 			ActivityID: routing.ExploreActivityID,
 			To:         st.NodeID,

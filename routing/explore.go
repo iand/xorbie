@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,9 @@ type ExploreSchedule interface {
 
 // ExploreConfig specifies optional configuration for an [Explore]
 type ExploreConfig struct {
+	// Logger is a structured logger that will be used when logging.
+	Logger *slog.Logger
+
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
 
@@ -105,6 +109,13 @@ type ExploreConfig struct {
 
 // Validate checks the configuration options and returns an error if any have invalid values.
 func (cfg *ExploreConfig) Validate() error {
+	if cfg.Logger == nil {
+		return &coordt.ConfigurationError{
+			Component: "ExploreConfig",
+			Err:       fmt.Errorf("logger must not be nil"),
+		}
+	}
+
 	if cfg.Tracer == nil {
 		return &coordt.ConfigurationError{
 			Component: "ExploreConfig",
@@ -147,6 +158,7 @@ func (cfg *ExploreConfig) Validate() error {
 // Options may be overridden before passing to [NewExplore].
 func DefaultExploreConfig() *ExploreConfig {
 	return &ExploreConfig{
+		Logger: slog.Default(),
 		Tracer: coordt.NoopTracer(),
 		Meter:  coordt.NoopMeter(),
 
@@ -290,6 +302,7 @@ func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEv
 	e.qry = qry
 	e.qryCpl = cpl
 	e.cplAttributeSet.Store(attribute.NewSet(attribute.Int("cpl", cpl)))
+	e.cfg.Logger.Debug("starting explore", slog.Int("cpl", cpl))
 
 	return e.advanceQuery(ctx, now, &query.EventQueryPoll{})
 }
