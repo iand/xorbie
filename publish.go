@@ -378,8 +378,11 @@ func (b *PublishBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 
 	if !b.inbound.enqueue(CtxEvent[BehaviourEvent]{Ctx: ctx, Event: ev}) {
 		b.counterInboundDropped.Add(ctx, 1)
-		b.cfg.Logger.Debug("dropped inbound event", slog.String("event", fmt.Sprintf("%T", ev)))
-		b.reportDropped(ctx, ev)
+		attrs := []any{slog.String("event", fmt.Sprintf("%T", ev))}
+		if aid := b.reportDropped(ctx, ev); aid != "" {
+			attrs = append(attrs, logAttrActivityID(aid))
+		}
+		b.cfg.Logger.Warn("dropped inbound event", attrs...)
 		return
 	}
 
@@ -389,10 +392,10 @@ func (b *PublishBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 	}
 }
 
-// reportDropped tells the caller of a dropped operation that it will not be carried out. An
-// event that starts a publish leaves a caller waiting on its monitor for a terminal event
-// that would otherwise never arrive.
-func (b *PublishBehaviour[K, N, M]) reportDropped(ctx context.Context, ev BehaviourEvent) {
+// reportDropped tells the caller of a dropped operation that it will not be carried out and
+// returns the activity id of that operation, if it had one. An event that starts a publish
+// leaves a caller waiting on its monitor for a terminal event that would otherwise never arrive.
+func (b *PublishBehaviour[K, N, M]) reportDropped(ctx context.Context, ev BehaviourEvent) coordt.ActivityID {
 	var activityID coordt.ActivityID
 	var monitor QueryMonitor[K, N, M, *EventPublishFinished[K, N]]
 
@@ -404,15 +407,16 @@ func (b *PublishBehaviour[K, N, M]) reportDropped(ctx context.Context, ev Behavi
 	case *EventStartOptimisticPublish[K, N, M]:
 		activityID, monitor = ev.ActivityID, ev.Notify
 	default:
-		return
+		return ""
 	}
 
 	if monitor == nil {
-		return
+		return activityID
 	}
 
 	n := &queryNotifier[K, N, M, *EventPublishFinished[K, N]]{monitor: monitor}
 	n.NotifyFinished(ctx, &EventPublishFinished[K, N]{ActivityID: activityID, Err: ErrEventDropped})
+	return activityID
 }
 
 func (b *PublishBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourEvent, performed bool) {
@@ -534,6 +538,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 	var cmd publish.PoolEvent
 	switch ev := pev.Event.(type) {
 	case *EventStartFollowUpPublish[K, N, M]:
+		b.cfg.Logger.Debug("starting follow up publish", logAttrActivityID(ev.ActivityID), logAttrKey(ev.Target), slog.Int("seeds", len(ev.KnownClosestNodes)))
 		cmd = &publish.EventPoolStartFollowUp[K, N, M]{
 			ActivityID: ev.ActivityID,
 			Target:     ev.Target,
@@ -545,6 +550,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 		}
 
 	case *EventStartStaticPublish[K, N, M]:
+		b.cfg.Logger.Debug("starting static publish", logAttrActivityID(ev.ActivityID), logAttrKey(ev.Target), slog.Int("nodes", len(ev.Nodes)), slog.Int("quorum", ev.Quorum))
 		cmd = &publish.EventPoolStartStatic[K, N, M]{
 			ActivityID: ev.ActivityID,
 			Target:     ev.Target,
@@ -557,6 +563,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 		}
 
 	case *EventStartOptimisticPublish[K, N, M]:
+		b.cfg.Logger.Debug("starting optimistic publish", logAttrActivityID(ev.ActivityID), logAttrKey(ev.Target), slog.Int("seeds", len(ev.KnownClosestNodes)), slog.Int("network_size", ev.NetworkSize))
 		cmd = &publish.EventPoolStartOptimistic[K, N, M]{
 			ActivityID:  ev.ActivityID,
 			Target:      ev.Target,
@@ -604,6 +611,8 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 				Error:  ev.Err,
 			})
 		}
+
+		b.cfg.Logger.Debug("publish request failed", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err))
 
 		// queue an event that will notify the routing behaviour of a failed node
 		b.pendingOutbound = append(b.pendingOutbound, &EventNotifyNonConnectivity[K, N]{
@@ -670,6 +679,8 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 		}
 
 	case *EventSendMessageFailure[K, N, M]:
+		b.cfg.Logger.Debug("publish request failed", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err))
+
 		// queue an event that will notify the routing behaviour of a failed node
 		b.pendingOutbound = append(b.pendingOutbound, &EventNotifyNonConnectivity[K, N]{
 			ev.To,
@@ -729,6 +740,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			Notify:     b,
 		}, true
 	case *publish.StatePoolStoreRecord[K, N, M]:
+		b.cfg.Logger.Debug("publish storing record", logAttrActivityID(st.ActivityID), logAttrNodeID(st.NodeID))
 		return &EventOutboundSendMessage[K, N, M]{
 			ActivityID: st.ActivityID,
 			To:         st.NodeID,
@@ -740,6 +752,15 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 		// the state has no due time and the pool has removed the publish, so the
 		// pool must be advanced again to report when the remaining publishes are next due
 		b.pollAgain = true
+
+		b.cfg.Logger.Debug("publish finished",
+			logAttrActivityID(st.ActivityID),
+			slog.Int("stored", len(st.Contacted)-len(st.Errors)),
+			slog.Int("contacted", len(st.Contacted)),
+			slog.Int("failed", len(st.Errors)),
+			slog.Int("requests", st.QueryStats.Requests),
+			slog.Int("request_failures", st.QueryStats.Failure),
+		)
 
 		waiter, ok := b.notifiers[st.ActivityID]
 		if ok {
@@ -754,7 +775,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 	case *publish.StatePoolPublishFailure:
 		b.pollAgain = true
 
-		b.cfg.Logger.Warn("publish failed to start", slog.String("activityid", string(st.ActivityID)), logAttrError(st.Error))
+		b.cfg.Logger.Warn("publish failed to start", logAttrActivityID(st.ActivityID), logAttrError(st.Error))
 
 		waiter, ok := b.notifiers[st.ActivityID]
 		if ok {

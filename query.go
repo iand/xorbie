@@ -233,8 +233,11 @@ func (p *QueryBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent)
 
 	if !p.inbound.enqueue(CtxEvent[BehaviourEvent]{Ctx: ctx, Event: ev}) {
 		p.counterInboundDropped.Add(ctx, 1)
-		p.cfg.Logger.Debug("dropped inbound event", slog.String("event", fmt.Sprintf("%T", ev)))
-		p.reportDropped(ctx, ev)
+		attrs := []any{slog.String("event", fmt.Sprintf("%T", ev))}
+		if aid := p.reportDropped(ctx, ev); aid != "" {
+			attrs = append(attrs, logAttrActivityID(aid))
+		}
+		p.cfg.Logger.Warn("dropped inbound event", attrs...)
 		return
 	}
 
@@ -244,10 +247,10 @@ func (p *QueryBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent)
 	}
 }
 
-// reportDropped tells the caller of a dropped operation that it will not be carried out. An
-// event that starts a query leaves a caller waiting on its monitor for a terminal event that
-// would otherwise never arrive.
-func (p *QueryBehaviour[K, N, M]) reportDropped(ctx context.Context, ev BehaviourEvent) {
+// reportDropped tells the caller of a dropped operation that it will not be carried out and
+// returns the activity id of that operation, if it had one. An event that starts a query leaves
+// a caller waiting on its monitor for a terminal event that would otherwise never arrive.
+func (p *QueryBehaviour[K, N, M]) reportDropped(ctx context.Context, ev BehaviourEvent) coordt.ActivityID {
 	var activityID coordt.ActivityID
 	var monitor QueryMonitor[K, N, M, *EventQueryFinished[K, N]]
 
@@ -257,15 +260,16 @@ func (p *QueryBehaviour[K, N, M]) reportDropped(ctx context.Context, ev Behaviou
 	case *EventStartMessageQuery[K, N, M]:
 		activityID, monitor = ev.ActivityID, ev.Notify
 	default:
-		return
+		return ""
 	}
 
 	if monitor == nil {
-		return
+		return activityID
 	}
 
 	n := &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: monitor}
 	n.NotifyFinished(ctx, &EventQueryFinished[K, N]{ActivityID: activityID, Err: ErrEventDropped})
+	return activityID
 }
 
 // Ready returns a channel that signals when the query behaviour is ready to
@@ -382,7 +386,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 		}
 	case *EventGetCloserNodesFailure[K, N]:
 		// queue an event that will notify the routing behaviour of a failed node
-		p.cfg.Logger.Debug("node has no connectivity", logAttrNodeID(ev.To), "source", "query")
+		p.cfg.Logger.Debug("node has no connectivity", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err), "source", "query")
 		p.queueNonConnectivityEvent(ev.To)
 
 		cmd = &query.EventPoolNodeFailure[K, N]{
@@ -412,7 +416,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 		}
 	case *EventSendMessageFailure[K, N, M]:
 		// queue an event that will notify the routing behaviour of a failed node
-		p.cfg.Logger.Debug("node has no connectivity", logAttrNodeID(ev.To), "source", "query")
+		p.cfg.Logger.Debug("node has no connectivity", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err), "source", "query")
 		p.queueNonConnectivityEvent(ev.To)
 
 		cmd = &query.EventPoolNodeFailure[K, N]{
@@ -494,9 +498,18 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 	case *query.StatePoolQueryFinished[K, N]:
 		if p.cfg.NetworkSize != nil && len(st.ClosestNodes) > 0 {
 			if err := p.cfg.NetworkSize.Track(now, st.Target, st.ClosestNodes); err != nil {
-				p.cfg.Logger.Warn("track query result", logAttrError(err))
+				p.cfg.Logger.Warn("track query result", logAttrActivityID(st.ActivityID), logAttrError(err))
 			}
 		}
+
+		p.cfg.Logger.Debug("query finished",
+			logAttrActivityID(st.ActivityID),
+			slog.Duration("elapsed", st.Stats.End.Sub(st.Stats.Start)),
+			slog.Int("requests", st.Stats.Requests),
+			slog.Int("successes", st.Stats.Success),
+			slog.Int("failures", st.Stats.Failure),
+			slog.Int("closest", len(st.ClosestNodes)),
+		)
 
 		// the state carries no due time and the pool has removed the query, so the pool
 		// must be advanced again to report when the remaining queries are next due
@@ -507,6 +520,13 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 			ClosestNodes: st.ClosestNodes,
 		})
 	case *query.StatePoolQueryTimeout:
+		p.cfg.Logger.Debug("query timed out",
+			logAttrActivityID(st.ActivityID),
+			slog.Duration("elapsed", st.Stats.End.Sub(st.Stats.Start)),
+			slog.Int("requests", st.Stats.Requests),
+			slog.Int("failures", st.Stats.Failure),
+		)
+
 		// the state carries no due time and the pool has removed the query, so the pool
 		// must be advanced again to report when the remaining queries are next due
 		p.pollAgain = true

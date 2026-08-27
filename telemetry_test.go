@@ -2,6 +2,7 @@ package xorbie
 
 import (
 	"context"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -109,4 +110,23 @@ func TestCoordinatorReportsThroughInjectedProvider(t *testing.T) {
 	} {
 		require.Contains(t, sums, name)
 	}
+}
+
+// TestLogAttrKey checks that a key log attribute carries the key's hexadecimal form rather than an
+// empty structure.
+func TestLogAttrKey(t *testing.T) {
+	attr := logAttrKey(tiny.Key(0x2a))
+
+	require.Equal(t, "key", attr.Key)
+	require.Equal(t, slog.KindString, attr.Value.Kind())
+	require.Equal(t, "2a", attr.Value.String())
+}
+
+// TestLogAttrActivityID checks that an activity id log attribute is keyed "aid".
+func TestLogAttrActivityID(t *testing.T) {
+	attr := logAttrActivityID(coordt.ActivityID("query-7"))
+
+	require.Equal(t, "aid", attr.Key)
+	require.Equal(t, slog.KindString, attr.Value.Kind())
+	require.Equal(t, "query-7", attr.Value.String())
 }

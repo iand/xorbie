@@ -238,7 +238,7 @@ func (b *NetworkBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 	case *EventOutboundGetCloserNodes[K, N]:
 		if !b.notifyHandler(ctx, ev.To, ev) {
 			b.counterRequestsDropped.Add(ctx, 1)
-			b.logger.Debug("dropped request to find closer nodes", logAttrNodeID(ev.To))
+			b.logger.Debug("dropped request to find closer nodes", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To))
 			if ev.Notify != nil {
 				ev.Notify.Notify(ctx, &EventGetCloserNodesFailure[K, N]{
 					ActivityID: ev.ActivityID,
@@ -251,7 +251,7 @@ func (b *NetworkBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 	case *EventOutboundSendMessage[K, N, M]:
 		if !b.notifyHandler(ctx, ev.To, ev) {
 			b.counterRequestsDropped.Add(ctx, 1)
-			b.logger.Debug("dropped request to send message", logAttrNodeID(ev.To))
+			b.logger.Debug("dropped request to send message", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To))
 			if ev.Notify != nil {
 				ev.Notify.Notify(ctx, &EventSendMessageFailure[K, N, M]{
 					ActivityID: ev.ActivityID,

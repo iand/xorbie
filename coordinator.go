@@ -463,7 +463,8 @@ func (c *Coordinator[K, N, M]) GetClosestNodes(ctx context.Context, k K, n int) 
 func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
 	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.Query")
 	defer span.End()
-	c.cfg.Logger.Debug("starting query for closest nodes", logAttrKey(target))
+	activityID := c.newActivityID()
+	c.cfg.Logger.Debug("starting query for closest nodes", logAttrActivityID(activityID), logAttrKey(target))
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -482,7 +483,6 @@ func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn co
 	}
 
 	waiter := NewQueryWaiter[K, N, M](numResults)
-	activityID := c.newActivityID()
 
 	cmd := &EventStartFindCloserQuery[K, N, M]{
 		ActivityID:        activityID,
@@ -521,7 +521,9 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 	if fn == nil {
 		fn = func(context.Context, N, M, coordt.QueryStats) error { return nil }
 	}
-	c.cfg.Logger.Debug("starting query with message", logAttrKey(msg.Target()))
+
+	activityID := c.newActivityID()
+	c.cfg.Logger.Debug("starting query with message", logAttrActivityID(activityID), logAttrKey(msg.Target()))
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -536,7 +538,6 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 	}
 
 	waiter := NewQueryWaiter[K, N, M](numResults)
-	activityID := c.newActivityID()
 
 	cmd := &EventStartMessageQuery[K, N, M]{
 		ActivityID:        activityID,
@@ -559,6 +560,8 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 // strategy when the network size is not yet known. It returns when the publish has finished,
 // with the counts of what it did.
 func (c *Coordinator[K, N, M]) Publish(ctx context.Context, msg M) (coordt.PublishStats, error) {
+	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.Publish")
+	defer span.End()
 	stats, err := c.PublishOptimistic(ctx, msg)
 	if errors.Is(err, netsize.ErrNotEnoughData) {
 		return c.PublishFollowUp(ctx, msg)
@@ -575,7 +578,6 @@ func (c *Coordinator[K, N, M]) PublishFollowUp(ctx context.Context, msg M) (coor
 	if any(msg) == nil {
 		return coordt.PublishStats{}, fmt.Errorf("no message supplied for publish")
 	}
-	c.cfg.Logger.Debug("starting publish with message", logAttrKey(msg.Target()))
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -699,7 +701,7 @@ func (c *Coordinator[K, N, M]) awaitPublish(ctx context.Context, waiter *Publish
 	// The per node errors are reported no further, so they are logged here rather than
 	// discarded with the event.
 	for _, e := range ev.Errors {
-		c.cfg.Logger.Debug("node did not store record", "node", e.Node.String(), "err", e.Err)
+		c.cfg.Logger.Debug("node did not store record", logAttrActivityID(ev.ActivityID), logAttrNodeID(e.Node), logAttrError(e.Err))
 	}
 
 	stats := coordt.PublishStats{
@@ -736,7 +738,7 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 				continue
 			}
 			ctx, ev := wev.Ctx, wev.Event
-			c.cfg.Logger.Debug("query made progress", "query_id", activityID, logAttrNodeID(ev.NodeID), slog.Duration("elapsed", time.Since(ev.Stats.Start)), slog.Int("requests", ev.Stats.Requests), slog.Int("failures", ev.Stats.Failure))
+			c.cfg.Logger.Debug("query made progress", logAttrActivityID(activityID), logAttrNodeID(ev.NodeID), slog.Duration("elapsed", time.Since(ev.Stats.Start)), slog.Int("requests", ev.Stats.Requests), slog.Int("failures", ev.Stats.Failure))
 			lastStats = coordt.QueryStats{
 				Start:    ev.Stats.Start,
 				Requests: ev.Stats.Requests,
@@ -746,7 +748,7 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 			err := fn(ctx, ev.NodeID, ev.Response, lastStats)
 			if errors.Is(err, coordt.ErrSkipRemaining) {
 				// done
-				c.cfg.Logger.Debug("query done", "query_id", activityID)
+				c.cfg.Logger.Debug("query done", logAttrActivityID(activityID))
 				c.queryBehaviour.Notify(ctx, &EventStopQuery{ActivityID: activityID})
 				return nil, lastStats, nil
 			}
@@ -759,7 +761,7 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 			// drain the progress notification channel
 			for pev := range waiter.Progressed() {
 				ctx, ev := pev.Ctx, pev.Event
-				c.cfg.Logger.Debug("query made progress", "query_id", activityID, logAttrNodeID(ev.NodeID), slog.Duration("elapsed", time.Since(ev.Stats.Start)), slog.Int("requests", ev.Stats.Requests), slog.Int("failures", ev.Stats.Failure))
+				c.cfg.Logger.Debug("query made progress", logAttrActivityID(activityID), logAttrNodeID(ev.NodeID), slog.Duration("elapsed", time.Since(ev.Stats.Start)), slog.Int("requests", ev.Stats.Requests), slog.Int("failures", ev.Stats.Failure))
 				lastStats = coordt.QueryStats{
 					Start:    ev.Stats.Start,
 					Requests: ev.Stats.Requests,
@@ -770,7 +772,7 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 				if errors.Is(err, coordt.ErrSkipRemaining) {
 					// the caller has seen all it wants to, so stop offering nodes and
 					// report the outcome of the query as usual
-					c.cfg.Logger.Debug("query done", "query_id", activityID)
+					c.cfg.Logger.Debug("query done", logAttrActivityID(activityID))
 					break
 				}
 				if err != nil {
@@ -783,13 +785,13 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 			}
 
 			if wev.Event.Err != nil {
-				c.cfg.Logger.Debug("query ended early", "query_id", activityID, slog.String("reason", wev.Event.Err.Error()), slog.Int("requests", wev.Event.Stats.Requests), slog.Int("failures", wev.Event.Stats.Failure))
+				c.cfg.Logger.Debug("query ended early", logAttrActivityID(activityID), slog.String("reason", wev.Event.Err.Error()), slog.Int("requests", wev.Event.Stats.Requests), slog.Int("failures", wev.Event.Stats.Failure))
 				return nil, lastStats, wev.Event.Err
 			}
 
 			// query is done
 			lastStats.Exhausted = true
-			c.cfg.Logger.Debug("query ran to exhaustion", "query_id", activityID, slog.Duration("elapsed", wev.Event.Stats.End.Sub(wev.Event.Stats.Start)), slog.Int("requests", wev.Event.Stats.Requests), slog.Int("failures", wev.Event.Stats.Failure))
+			c.cfg.Logger.Debug("query ran to exhaustion", logAttrActivityID(activityID), slog.Duration("elapsed", wev.Event.Stats.End.Sub(wev.Event.Stats.Start)), slog.Int("requests", wev.Event.Stats.Requests), slog.Int("failures", wev.Event.Stats.Failure))
 			return wev.Event.ClosestNodes, lastStats, nil
 
 		}

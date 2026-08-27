@@ -6,8 +6,12 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/key"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/iand/xorbie/coordt"
 )
 
 // meterName and tracerName name this package as the source of the telemetry it emits.
@@ -62,15 +66,19 @@ func NewTelemetry(meterProvider metric.MeterProvider, tracerProvider trace.Trace
 	return t, nil
 }
 
-// logAttrNodeID returns a log attribute naming a node.
-func logAttrNodeID(n fmt.Stringer) slog.Attr {
+// logAttrNodeID returns a log attribute carrying a node's identifier.
+func logAttrNodeID[K kad.Key[K], N kad.NodeID[K]](n N) slog.Attr {
 	return slog.String("node_id", n.String())
 }
 
-// logAttrKey returns a log attribute naming a Kademlia key. A key is not required to carry a
-// string form, so the value is left for the handler to format.
-func logAttrKey(k any) slog.Attr {
-	return slog.Any("key", k)
+// logAttrKey returns a log attribute carrying a Kademlia key in hexadecimal form.
+func logAttrKey[K kad.Key[K]](k K) slog.Attr {
+	return slog.String("key", key.HexString(k))
+}
+
+// logAttrActivityID returns a log attribute carrying an operation's activity id.
+func logAttrActivityID(id coordt.ActivityID) slog.Attr {
+	return slog.String("aid", string(id))
 }
 
 // RecordEventLoopPass records one pass of the coordinator's event loop and the time it spent
