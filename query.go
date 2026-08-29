@@ -241,10 +241,7 @@ func (p *QueryBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent)
 		return
 	}
 
-	select {
-	case p.ready <- struct{}{}:
-	default:
-	}
+	signalReady(p.ready)
 }
 
 // reportDropped tells the caller of a dropped operation that it will not be carried out and
@@ -375,8 +372,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			waiter.TryNotifyProgressed(ctx, &EventQueryProgressed[K, N, M]{
 				NodeID:     ev.To,
 				ActivityID: ev.ActivityID,
-				// CloserNodes: CloserNodeIDs(ev.CloserNodes),
-				Stats: stats,
+				Stats:      stats,
 			})
 		}
 		cmd = &query.EventPoolNodeResponse[K, N]{

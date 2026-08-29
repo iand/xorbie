@@ -387,10 +387,7 @@ func (b *PublishBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 		return
 	}
 
-	select {
-	case b.ready <- struct{}{}:
-	default:
-	}
+	signalReady(b.ready)
 }
 
 // reportDropped tells the caller of a dropped operation that it will not be carried out and

@@ -269,10 +269,7 @@ func (b *NetworkBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 	defer b.pendingMu.Unlock()
 
 	if len(b.pending) > 0 {
-		select {
-		case b.ready <- struct{}{}:
-		default:
-		}
+		signalReady(b.ready)
 	}
 }
 

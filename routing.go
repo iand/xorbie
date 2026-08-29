@@ -545,10 +545,7 @@ func (r *RoutingBehaviour[K, N]) Notify(ctx context.Context, ev BehaviourEvent) 
 		return
 	}
 
-	select {
-	case r.ready <- struct{}{}:
-	default:
-	}
+	signalReady(r.ready)
 }
 
 func (r *RoutingBehaviour[K, N]) Ready() <-chan struct{} {
@@ -655,7 +652,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		return r.advanceBootstrap(ctx, now, cmd)
 
 	case *EventAddNode[K, N]:
-		span.SetAttributes(attribute.String("event", "EventAddAddrInfo"))
+		span.SetAttributes(attribute.String("event", "EventAddNode"))
 		// Ignore self
 		if r.self.String() == ev.NodeID.String() {
 			break
