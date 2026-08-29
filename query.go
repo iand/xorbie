@@ -600,6 +600,9 @@ func (w *queryNotifier[K, N, M, E]) DrainPending() {
 			return
 		}
 	}
+
+	// Every pending event was sent, clear so as not to redeliver them
+	w.pending = nil
 }
 
 func (w *queryNotifier[K, N, M, E]) NotifyFinished(ctx context.Context, ev E) {

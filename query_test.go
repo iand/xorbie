@@ -688,3 +688,33 @@ func TestQueryBehaviourTracksQueryResults(t *testing.T) {
 		t.Error("got no samples, want the completed queries to have been tracked")
 	}
 }
+
+func TestQueryNotifierDrainPendingNoResend(t *testing.T) {
+	// A progressed channel with room for a single event.
+	waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](1)
+	n := &queryNotifier[tiny.Key, tiny.Node, tiny.Message, *EventQueryFinished[tiny.Key, tiny.Node]]{monitor: waiter}
+
+	ctx := context.Background()
+	first := &EventQueryProgressed[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "first"}
+	second := &EventQueryProgressed[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "second"}
+
+	// The first event fits in the channel buffer and is sent directly.
+	require.True(t, n.TryNotifyProgressed(ctx, first))
+	// The second event finds the buffer full and is held as pending.
+	require.False(t, n.TryNotifyProgressed(ctx, second))
+
+	// Consume the buffered event, freeing a slot.
+	require.Equal(t, first, (<-waiter.Progressed()).Event)
+
+	// Drain the pending event into the now-free slot.
+	n.DrainPending()
+	require.Equal(t, second, (<-waiter.Progressed()).Event)
+
+	// A second drain must not resend the already-delivered event.
+	n.DrainPending()
+	select {
+	case ce := <-waiter.Progressed():
+		t.Fatalf("progressed event was redelivered: %v", ce.Event.ActivityID)
+	default:
+	}
+}
