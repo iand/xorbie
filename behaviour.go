@@ -78,11 +78,6 @@ type Notify[E BehaviourEvent] interface {
 	Notify(ctx context.Context, ev E)
 }
 
-type NotifyCloser[E BehaviourEvent] interface {
-	Notify[E]
-	Close()
-}
-
 type NotifyFunc[E BehaviourEvent] func(ctx context.Context, ev E)
 
 func (f NotifyFunc[E]) Notify(ctx context.Context, ev E) {
@@ -176,55 +171,6 @@ func (t *readyTimer) Disarm() {
 type CtxEvent[E any] struct {
 	Ctx   context.Context
 	Event E
-}
-
-// A Waiter is a Notifiee whose Notify method forwards the
-// notified event to a channel which a client can wait on.
-type Waiter[E BehaviourEvent] struct {
-	pending chan WaiterEvent[E]
-	done    atomic.Bool
-}
-
-var _ Notify[BehaviourEvent] = (*Waiter[BehaviourEvent])(nil)
-
-func NewWaiter[E BehaviourEvent]() *Waiter[E] {
-	w := &Waiter[E]{
-		pending: make(chan WaiterEvent[E], 1),
-	}
-	return w
-}
-
-type WaiterEvent[E BehaviourEvent] struct {
-	Ctx   context.Context
-	Event E
-}
-
-func (w *Waiter[E]) Notify(ctx context.Context, ev E) {
-	if w.done.Load() {
-		return
-	}
-	select {
-	case <-ctx.Done(): // this is the context for the work item
-		return
-	case w.pending <- WaiterEvent[E]{
-		Ctx:   ctx,
-		Event: ev,
-	}:
-		return
-
-	}
-}
-
-// Close signals that the waiter should not forward and further calls to Notify.
-// It closes the waiter channel so a client selecting on it will receive the close
-// operation.
-func (w *Waiter[E]) Close() {
-	w.done.Store(true)
-	close(w.pending)
-}
-
-func (w *Waiter[E]) Chan() <-chan WaiterEvent[E] {
-	return w.pending
 }
 
 // A QueryMonitor receives event notifications on the progress of a query
