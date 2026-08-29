@@ -20,6 +20,7 @@ import (
 // available for it, either for the node it was addressed to or across all nodes.
 var ErrRequestDropped = errors.New("request dropped")
 
+// NetworkConfig configures a [NetworkBehaviour].
 type NetworkConfig struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -90,6 +91,7 @@ func (cfg *NetworkConfig) Validate() error {
 	return nil
 }
 
+// DefaultNetworkConfig returns a [NetworkConfig] with default values.
 func DefaultNetworkConfig() *NetworkConfig {
 	return &NetworkConfig{
 		Logger:       slog.Default(),
@@ -101,6 +103,7 @@ func DefaultNetworkConfig() *NetworkConfig {
 	}
 }
 
+// NetworkBehaviour sends requests to other nodes through a node handler per node.
 type NetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// cfg is a copy of the optional configuration supplied to the behaviour
 	cfg NetworkConfig
@@ -132,6 +135,7 @@ type NetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 	tracer trace.Tracer
 }
 
+// NewNetworkBehaviour returns a new [NetworkBehaviour] that sends requests through rtr.
 func NewNetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](rtr coordt.Router[K, N, M], cfg *NetworkConfig) (*NetworkBehaviour[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultNetworkConfig()
@@ -374,6 +378,7 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	done chan struct{}
 }
 
+// NewNodeHandler returns a new [NodeHandler] that sends requests to node self through rtr.
 func NewNodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, rtr coordt.Router[K, N, M], slots *slots, cfg *NetworkConfig, onIdle func(*NodeHandler[K, N, M]) bool) *NodeHandler[K, N, M] {
 	h := &NodeHandler[K, N, M]{
 		self:        self,
@@ -520,6 +525,7 @@ func (h *NodeHandler[K, N, M]) Close() {
 	})
 }
 
+// ID returns the id of the node the handler sends requests to.
 func (h *NodeHandler[K, N, M]) ID() N {
 	return h.self
 }

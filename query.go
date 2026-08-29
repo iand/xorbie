@@ -17,6 +17,7 @@ import (
 	"github.com/iand/xorbie/query"
 )
 
+// QueryConfig configures a [QueryBehaviour].
 type QueryConfig[K kad.Key[K], N kad.NodeID[K]] struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -110,6 +111,7 @@ func (cfg *QueryConfig[K, N]) Validate() error {
 	return nil
 }
 
+// DefaultQueryConfig returns a [QueryConfig] with default values.
 func DefaultQueryConfig[K kad.Key[K], N kad.NodeID[K]]() *QueryConfig[K, N] {
 	return &QueryConfig[K, N]{
 		Logger:             slog.Default(),

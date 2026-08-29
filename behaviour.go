@@ -78,12 +78,14 @@ type Notify[E BehaviourEvent] interface {
 	Notify(ctx context.Context, ev E)
 }
 
+// NotifyFunc adapts a function to the [Notify] interface.
 type NotifyFunc[E BehaviourEvent] func(ctx context.Context, ev E)
 
 func (f NotifyFunc[E]) Notify(ctx context.Context, ev E) {
 	f(ctx, ev)
 }
 
+// Behaviour is a unit of the coordinator that consumes inbound events of type I and emits outbound events of type O.
 type Behaviour[I BehaviourEvent, O BehaviourEvent] interface {
 	// Ready returns a channel that signals when the behaviour is ready to perform work.
 	// A behaviour must signal whenever it has work available, including work that has
@@ -198,6 +200,7 @@ type QueryMonitorHook[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N], E T
 	BeforeFinished   func()
 }
 
+// NewQueryMonitorHook returns a [QueryMonitorHook] wrapping qm with no-op hooks.
 func NewQueryMonitorHook[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N], E TerminalQueryEvent](qm QueryMonitor[K, N, M, E]) *QueryMonitorHook[K, N, M, E] {
 	return &QueryMonitorHook[K, N, M, E]{
 		qm:               qm,

@@ -19,6 +19,7 @@ import (
 	"github.com/iand/xorbie/routing"
 )
 
+// RoutingConfig configures a [RoutingBehaviour].
 type RoutingConfig[K kad.Key[K], N kad.NodeID[K]] struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -291,6 +292,7 @@ func (cfg *RoutingConfig[K, N]) Validate() error {
 	return nil
 }
 
+// DefaultRoutingConfig returns a [RoutingConfig] with default values.
 func DefaultRoutingConfig[K kad.Key[K], N kad.NodeID[K]]() *RoutingConfig[K, N] {
 	return &RoutingConfig[K, N]{
 		Logger: slog.Default(),
@@ -390,6 +392,7 @@ type RoutingBehaviour[K kad.Key[K], N kad.NodeID[K]] struct {
 	readyTimer *readyTimer
 }
 
+// NewRoutingBehaviour returns a new [RoutingBehaviour] maintaining routing table rt.
 func NewRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](self N, rt routing.RoutingTableCpl[K, N], cfg *RoutingConfig[K, N]) (*RoutingBehaviour[K, N], error) {
 	if cfg == nil {
 		cfg = DefaultRoutingConfig[K, N]()

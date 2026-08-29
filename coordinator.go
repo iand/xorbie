@@ -72,10 +72,12 @@ type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	lastActivityID atomic.Uint64
 }
 
+// RoutingNotifier receives [RoutingNotification] events from the coordinator.
 type RoutingNotifier interface {
 	Notify(context.Context, RoutingNotification)
 }
 
+// CoordinatorConfig configures a [Coordinator].
 type CoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -156,6 +158,7 @@ func (cfg *CoordinatorConfig[K, N, M]) Validate() error {
 	return nil
 }
 
+// DefaultCoordinatorConfig returns a [CoordinatorConfig] with default values.
 func DefaultCoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]() *CoordinatorConfig[K, N, M] {
 	cfg := &CoordinatorConfig[K, N, M]{
 		Logger:            slog.Default(),
@@ -187,6 +190,7 @@ func DefaultCoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K,
 	return cfg
 }
 
+// NewCoordinator creates a [Coordinator], starts its event loop and returns it.
 func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	self N,
 	rtr coordt.Router[K, N, M],
@@ -359,6 +363,7 @@ func (c *Coordinator[K, N, M]) Close() error {
 	return nil
 }
 
+// ID returns the node id the coordinator runs on.
 func (c *Coordinator[K, N, M]) ID() N {
 	return c.self
 }
@@ -422,6 +427,7 @@ func (c *Coordinator[K, N, M]) dispatchEvent(ctx context.Context, ev BehaviourEv
 	}
 }
 
+// SetRoutingNotifier registers rn as the sink for routing notifications, replacing any previous one.
 func (c *Coordinator[K, N, M]) SetRoutingNotifier(rn RoutingNotifier) {
 	c.routingNotifierMu.Lock()
 	c.routingNotifier = rn
@@ -888,6 +894,7 @@ type BufferedRoutingNotifier[K kad.Key[K], N kad.NodeID[K]] struct {
 	signal   chan struct{}
 }
 
+// NewBufferedRoutingNotifier returns a new [BufferedRoutingNotifier].
 func NewBufferedRoutingNotifier[K kad.Key[K], N kad.NodeID[K]]() *BufferedRoutingNotifier[K, N] {
 	return &BufferedRoutingNotifier[K, N]{
 		signal: make(chan struct{}, 1),
@@ -904,6 +911,7 @@ func (w *BufferedRoutingNotifier[K, N]) Notify(ctx context.Context, ev RoutingNo
 	w.mu.Unlock()
 }
 
+// Expect blocks until a [RoutingNotification] of the same type as expected is seen, or the context is done.
 func (w *BufferedRoutingNotifier[K, N]) Expect(ctx context.Context, expected RoutingNotification) (RoutingNotification, error) {
 	for {
 		// look in buffered events
@@ -989,6 +997,7 @@ type QueryWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	finished   chan CtxEvent[*EventQueryFinished[K, N]]
 }
 
+// NewQueryWaiter returns a [QueryWaiter] whose progress channel buffers n events.
 func NewQueryWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](n int) *QueryWaiter[K, N, M] {
 	w := &QueryWaiter[K, N, M]{
 		progressed: make(chan CtxEvent[*EventQueryProgressed[K, N, M]], n),

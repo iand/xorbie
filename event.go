@@ -9,6 +9,7 @@ import (
 	"github.com/iand/xorbie/query"
 )
 
+// BehaviourEvent is an event passed between the coordinator and its behaviours.
 type BehaviourEvent interface {
 	behaviourEvent()
 }
@@ -37,16 +38,19 @@ type PublishCommand interface {
 	publishCommand()
 }
 
+// NodeHandlerRequest is a [BehaviourEvent] a node handler sends to its node.
 type NodeHandlerRequest interface {
 	BehaviourEvent
 	nodeHandlerRequest()
 }
 
+// NodeHandlerResponse is a [BehaviourEvent] carrying a node's reply back to the behaviour that made the request.
 type NodeHandlerResponse interface {
 	BehaviourEvent
 	nodeHandlerResponse()
 }
 
+// RoutingNotification is a [BehaviourEvent] reporting a change to the routing table.
 type RoutingNotification interface {
 	BehaviourEvent
 	routingNotification()
@@ -58,6 +62,7 @@ type TerminalQueryEvent interface {
 	terminalQueryEvent()
 }
 
+// EventStartBootstrap instructs the [RoutingBehaviour] to start a bootstrap.
 type EventStartBootstrap[K kad.Key[K], N kad.NodeID[K]] struct {
 	// SeedNodes are the nodes the bootstrap should start from. When empty the nodes
 	// configured as [RoutingConfig.BootstrapPeers] are used.
@@ -67,6 +72,7 @@ type EventStartBootstrap[K kad.Key[K], N kad.NodeID[K]] struct {
 func (*EventStartBootstrap[K, N]) behaviourEvent() {}
 func (*EventStartBootstrap[K, N]) routingCommand() {}
 
+// EventOutboundGetCloserNodes instructs the [NetworkBehaviour] to ask a node for the nodes closest to a target key.
 type EventOutboundGetCloserNodes[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
 	To         N
@@ -79,6 +85,7 @@ func (*EventOutboundGetCloserNodes[K, N]) behaviourEvent()     {}
 func (*EventOutboundGetCloserNodes[K, N]) nodeHandlerRequest() {}
 func (*EventOutboundGetCloserNodes[K, N]) networkCommand()     {}
 
+// EventOutboundSendMessage instructs the [NetworkBehaviour] to send a message to a node.
 type EventOutboundSendMessage[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID coordt.ActivityID
 	To         N
@@ -91,6 +98,7 @@ func (*EventOutboundSendMessage[K, N, M]) behaviourEvent()     {}
 func (*EventOutboundSendMessage[K, N, M]) nodeHandlerRequest() {}
 func (*EventOutboundSendMessage[K, N, M]) networkCommand()     {}
 
+// EventStartMessageQuery instructs the [QueryBehaviour] to start a query that sends a message to each node it visits.
 type EventStartMessageQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID        coordt.ActivityID
 	Target            K
@@ -103,6 +111,7 @@ type EventStartMessageQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N
 func (*EventStartMessageQuery[K, N, M]) behaviourEvent() {}
 func (*EventStartMessageQuery[K, N, M]) queryCommand()   {}
 
+// EventStartFindCloserQuery instructs the [QueryBehaviour] to start a query for the nodes closest to a target key.
 type EventStartFindCloserQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID        coordt.ActivityID
 	Target            K
@@ -114,6 +123,7 @@ type EventStartFindCloserQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K
 func (*EventStartFindCloserQuery[K, N, M]) behaviourEvent() {}
 func (*EventStartFindCloserQuery[K, N, M]) queryCommand()   {}
 
+// EventStopQuery instructs the [QueryBehaviour] to stop a running query.
 type EventStopQuery struct {
 	ActivityID coordt.ActivityID
 }

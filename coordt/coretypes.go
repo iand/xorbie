@@ -44,6 +44,7 @@ var (
 // K is the key type, N the node type and M the message type the query operates on.
 type QueryFunc[K kad.Key[K], N kad.NodeID[K], M Message[K, N]] func(ctx context.Context, id N, resp M, stats QueryStats) error
 
+// QueryStats holds the counts and timings of one query.
 type QueryStats struct {
 	Start     time.Time // Start is the time the query began executing.
 	End       time.Time // End is the time the query stopped executing.
@@ -98,6 +99,7 @@ func (NoMessage[K, N]) Target() K {
 
 func (NoMessage[K, N]) CloserNodes() []N { return nil }
 
+// Router sends requests to other nodes and returns their replies.
 type Router[K kad.Key[K], N kad.NodeID[K], M Message[K, N]] interface {
 	// SendMessage attempts to send a request to another node, returning when a response is
 	// received or an error is encountered. deadline is the time by which the request should

@@ -20,6 +20,7 @@ import (
 	"github.com/iand/xorbie/publish"
 )
 
+// PublishConfig configures a [PublishBehaviour].
 type PublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -192,6 +193,7 @@ func (cfg *PublishConfig[K, N, M]) Validate() error {
 	return nil
 }
 
+// DefaultPublishConfig returns a [PublishConfig] with default values.
 func DefaultPublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]() *PublishConfig[K, N, M] {
 	return &PublishConfig[K, N, M]{
 		Logger:                        slog.Default(),
@@ -215,6 +217,7 @@ func DefaultPublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 	}
 }
 
+// PublishBehaviour stores records with other nodes and runs the region survey and reprovide.
 type PublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// cfg is a copy of the optional configuration supplied to the behaviour
 	cfg PublishConfig[K, N, M]
@@ -293,6 +296,7 @@ type PublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 	readyTimer *readyTimer
 }
 
+// NewPublishBehaviour returns a new [PublishBehaviour] that publishes through publishPool.
 func NewPublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](publishPool *publish.Pool[K, N, M], self N, rt kad.RoutingTable[K, N], cfg *PublishConfig[K, N, M]) (*PublishBehaviour[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultPublishConfig[K, N, M]()
@@ -962,6 +966,7 @@ type PublishWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	finished   chan CtxEvent[*EventPublishFinished[K, N]]
 }
 
+// NewPublishWaiter returns a [PublishWaiter] whose progress channel buffers n events.
 func NewPublishWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](n int) *PublishWaiter[K, N, M] {
 	w := &PublishWaiter[K, N, M]{
 		progressed: make(chan CtxEvent[*EventQueryProgressed[K, N, M]], n),
