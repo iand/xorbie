@@ -676,7 +676,6 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		switch ev.ActivityID {
 		case routing.BootstrapActivityID:
 			for _, info := range ev.CloserNodes {
-				// TODO: do this after advancing bootstrap
 				r.pendingOutbound = append(r.pendingOutbound, &EventAddNode[K, N]{
 					NodeID: info,
 				})

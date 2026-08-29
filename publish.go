@@ -668,7 +668,6 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 			break
 		}
 
-		// TODO: How do we know it's a StoreRecord response?
 		cmd = &publish.EventPoolStoreRecordSuccess[K, N, M]{
 			ActivityID: ev.ActivityID,
 			NodeID:     ev.To,
@@ -694,7 +693,6 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 			})
 		}
 
-		// TODO: How do we know it's a StoreRecord response?
 		cmd = &publish.EventPoolStoreRecordFailure[K, N, M]{
 			NodeID:     ev.To,
 			ActivityID: ev.ActivityID,
