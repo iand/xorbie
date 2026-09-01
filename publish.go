@@ -758,8 +758,7 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			slog.Int("stored", len(st.Contacted)-len(st.Errors)),
 			slog.Int("contacted", len(st.Contacted)),
 			slog.Int("failed", len(st.Errors)),
-			slog.Int("requests", st.QueryStats.Requests),
-			slog.Int("request_failures", st.QueryStats.Failure),
+			slog.Int("queries", st.QueryStats.Requests),
 		)
 
 		waiter, ok := b.notifiers[st.ActivityID]
