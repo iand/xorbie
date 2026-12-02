@@ -336,6 +336,7 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 		qryCfg.RequestTimeout = o.cfg.RequestTimeout
 		qryCfg.Timeout = o.cfg.Timeout
 		qryCfg.Tracer = o.cfg.Tracer
+		qryCfg.NumResults = o.cfg.ReplicationFactor
 
 		qry, err := query.NewFindCloserQuery[K, N, M](o.self, o.activityID, ev.Target, iter, o.seeds, qryCfg)
 		if err != nil {

@@ -224,6 +224,7 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	cfg.Network.Tracer, cfg.Network.Meter = behaviourTracer, behaviourMeter
 
 	cfg.Publish.RegionReplication = cfg.ReplicationFactor
+	cfg.Routing.Replication = cfg.ReplicationFactor
 
 	// initialize a new telemetry struct
 	tele, err := NewTelemetry(cfg.MeterProvider, cfg.TracerProvider)
@@ -321,6 +322,7 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	bpCfg := publish.DefaultPoolConfig()
 	bpCfg.Tracer = tele.Tracer
 	bpCfg.Optimistic.ReplicationFactor = cfg.ReplicationFactor
+	bpCfg.FollowUp.NumResults = cfg.ReplicationFactor
 	bpCfg.Optimistic.IndividualCertainty = cfg.Publish.OptimisticIndividualCertainty
 	bpCfg.Optimistic.SetStrictness = cfg.Publish.OptimisticSetStrictness
 

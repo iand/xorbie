@@ -41,6 +41,10 @@ type RoutingConfig[K kad.Key[K], N kad.NodeID[K]] struct {
 	// [Coordinator] keeps that many slots for responses, so other events are dropped first.
 	QueueCapacity int
 
+	// Replication is the number of closest nodes a bootstrap or explore lookup converges on, set
+	// by a [Coordinator] from [CoordinatorConfig.ReplicationFactor].
+	Replication int
+
 	// BootstrapTimeout is the time the behaviour should wait before terminating a bootstrap if it is not making progress.
 	BootstrapTimeout time.Duration
 
@@ -290,6 +294,13 @@ func (cfg *RoutingConfig[K, N]) Validate() error {
 		}
 	}
 
+	if cfg.Replication < 1 {
+		return &coordt.ConfigurationError{
+			Component: "RoutingConfig",
+			Err:       fmt.Errorf("replication must be greater than zero"),
+		}
+	}
+
 	return nil
 }
 
@@ -301,6 +312,7 @@ func DefaultRoutingConfig[K kad.Key[K], N kad.NodeID[K]]() *RoutingConfig[K, N] 
 		Meter:  coordt.NoopMeter(),
 
 		QueueCapacity: 1024, // MAGIC
+		Replication:   20,   // MAGIC
 
 		BootstrapTimeout:            5 * time.Minute, // MAGIC
 		BootstrapRequestConcurrency: 3,               // MAGIC
@@ -409,6 +421,7 @@ func NewRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](self N, rt routing.Routi
 	bootstrapCfg.RequestTimeout = cfg.BootstrapRequestTimeout
 	bootstrapCfg.MinimumPopulation = cfg.BootstrapMinimumPopulation
 	bootstrapCfg.RetryInterval = cfg.BootstrapRetryInterval
+	bootstrapCfg.NumResults = cfg.Replication
 
 	bootstrap, err := routing.NewBootstrap(self, rt, cfg.BootstrapPeers, bootstrapCfg)
 	if err != nil {
@@ -448,6 +461,7 @@ func NewRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](self N, rt routing.Routi
 		exploreCfg.Timeout = cfg.ExploreTimeout
 		exploreCfg.RequestConcurrency = cfg.ExploreRequestConcurrency
 		exploreCfg.RequestTimeout = cfg.ExploreRequestTimeout
+		exploreCfg.NumResults = cfg.Replication
 
 		schedule, err := routing.NewDynamicExploreSchedule(cfg.ExploreMaximumCpl, time.Now(), cfg.ExploreInterval, cfg.ExploreIntervalMultiplier, cfg.ExploreIntervalJitter)
 		if err != nil {

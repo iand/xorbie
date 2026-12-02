@@ -105,6 +105,9 @@ type ExploreConfig struct {
 
 	RequestConcurrency int           // the maximum number of concurrent requests that each query may have in flight
 	RequestTimeout     time.Duration // the timeout queries should use for contacting a single node
+
+	// NumResults is the number of closest nodes an explore query is seeded with and converges on.
+	NumResults int
 }
 
 // Validate checks the configuration options and returns an error if any have invalid values.
@@ -151,6 +154,13 @@ func (cfg *ExploreConfig) Validate() error {
 		}
 	}
 
+	if cfg.NumResults < 1 {
+		return &coordt.ConfigurationError{
+			Component: "ExploreConfig",
+			Err:       fmt.Errorf("number of results must be greater than zero"),
+		}
+	}
+
 	return nil
 }
 
@@ -165,6 +175,7 @@ func DefaultExploreConfig() *ExploreConfig {
 		Timeout:            10 * time.Minute, // MAGIC
 		RequestConcurrency: 3,                // MAGIC
 		RequestTimeout:     time.Minute,      // MAGIC
+		NumResults:         20,               // MAGIC
 	}
 }
 
@@ -283,7 +294,7 @@ func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEv
 			Error: fmt.Errorf("synthesize random node for cpl %d: %w", cpl, err),
 		}
 	}
-	seeds := e.rt.NearestNodes(node.Key(), 20)
+	seeds := e.rt.NearestNodes(node.Key(), e.cfg.NumResults)
 
 	iter := query.NewClosestNodesIter[K, N](node.Key())
 
@@ -291,6 +302,7 @@ func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEv
 	qryCfg.Concurrency = e.cfg.RequestConcurrency
 	qryCfg.RequestTimeout = e.cfg.RequestTimeout
 	qryCfg.Timeout = e.cfg.Timeout
+	qryCfg.NumResults = e.cfg.NumResults
 
 	qry, err := query.NewFindCloserQuery[K, N, coordt.NoMessage[K, N]](e.self, ExploreActivityID, node.Key(), iter, seeds, qryCfg)
 	if err != nil {

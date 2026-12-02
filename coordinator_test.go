@@ -1083,3 +1083,70 @@ func TestCoordinatorRegionSurveyTriggersPublish(t *testing.T) {
 		require.Contains(t, keys, k, "only provided keys are stored")
 	}
 }
+
+// TestCoordinatorReplicationFactorDrivesLookups checks that every lookup the coordinator starts
+// converges on ReplicationFactor nodes rather than a fixed number.
+func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
+	const k = 8
+
+	// newCoordinator returns a coordinator for the first of 40 nodes, which knows every other
+	// node, so each lookup has more than enough nodes to contact
+	newCoordinator := func(t *testing.T, ctx context.Context) (*Coordinator[tiny.Key, tiny.Node, tiny.Message], []*testPeer) {
+		_, nodes, err := linearTopology(40)
+		require.NoError(t, err)
+
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.ReplicationFactor = k
+		for _, n := range nodes[1:] {
+			nodes[0].RoutingTable.AddNode(n.NodeID)
+			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
+			cfg.Routing.BootstrapPeers = append(cfg.Routing.BootstrapPeers, n.NodeID)
+		}
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		return c, nodes
+	}
+
+	t.Run("closest", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, ctx)
+
+			closest, _, err := c.QueryClosest(ctx, nodes[39].NodeID.Key(), nil, 0)
+			require.NoError(t, err)
+			require.Len(t, closest, k)
+		})
+	})
+
+	t.Run("bootstrap", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, _ := newCoordinator(t, ctx)
+
+			rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
+			c.SetRoutingNotifier(rn)
+			require.NoError(t, c.Bootstrap(ctx))
+			synctest.Wait()
+
+			ev, err := rn.Expect(ctx, &EventBootstrapFinished{})
+			require.NoError(t, err)
+			stats := ev.(*EventBootstrapFinished).Stats
+			require.GreaterOrEqual(t, stats.Success, k)
+			require.Less(t, stats.Success, 20)
+		})
+	})
+
+	t.Run("follow up publish", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, ctx)
+
+			msg := tiny.Message{Content: "store this", TargetKey: nodes[39].NodeID.Key()}
+			stats, err := c.PublishFollowUp(ctx, msg)
+			require.NoError(t, err)
+			require.Equal(t, k, stats.StoreRequests)
+		})
+	})
+}

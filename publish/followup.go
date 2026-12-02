@@ -100,6 +100,9 @@ type FollowUpConfig struct {
 
 	// RequestTimeout is the timeout the query uses for contacting a single node.
 	RequestTimeout time.Duration
+
+	// NumResults is the number of closest nodes the record is stored with.
+	NumResults int
 }
 
 // Validate checks the configuration options and returns an error if any have invalid values.
@@ -128,6 +131,13 @@ func (cfg *FollowUpConfig) Validate() error {
 			Err:       fmt.Errorf("request timeout must be greater than zero"),
 		}
 	}
+	if cfg.NumResults < 1 {
+		return &coordt.ConfigurationError{
+			Component: "FollowUpConfig",
+			Err:       fmt.Errorf("number of results must be greater than zero"),
+		}
+	}
+
 	return nil
 }
 
@@ -139,6 +149,7 @@ func DefaultFollowUpConfig() *FollowUpConfig {
 		Timeout:            5 * time.Minute, // MAGIC
 		RequestConcurrency: 3,               // MAGIC
 		RequestTimeout:     time.Minute,     // MAGIC
+		NumResults:         20,              // MAGIC
 	}
 }
 
@@ -192,6 +203,7 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 		qryCfg.RequestTimeout = f.cfg.RequestTimeout
 		qryCfg.Timeout = f.cfg.Timeout
 		qryCfg.Tracer = f.cfg.Tracer
+		qryCfg.NumResults = f.cfg.NumResults
 
 		qry, err := query.NewFindCloserQuery[K, N, M](f.self, f.activityID, ev.Target, iter, f.seeds, qryCfg)
 		if err != nil {

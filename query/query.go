@@ -75,10 +75,10 @@ func (cfg *QueryConfig) Validate() error {
 // Options may be overridden before passing to NewQuery
 func DefaultQueryConfig() *QueryConfig {
 	return &QueryConfig{
-		Concurrency:    3,
-		NumResults:     20,
-		RequestTimeout: time.Minute,
-		Timeout:        5 * time.Minute,
+		Concurrency:    3,               // MAGIC
+		NumResults:     20,              // MAGIC
+		RequestTimeout: time.Minute,     // MAGIC
+		Timeout:        5 * time.Minute, // MAGIC
 		Tracer:         coordt.NoopTracer(),
 	}
 }

@@ -82,6 +82,9 @@ type BootstrapConfig struct {
 	RequestConcurrency int           // the maximum number of concurrent requests that each query may have in flight
 	RequestTimeout     time.Duration // the timeout queries should use for contacting a single node
 
+	// NumResults is the number of closest nodes a bootstrap query converges on.
+	NumResults int
+
 	// MinimumPopulation is the routing table population below which a bootstrap is started
 	// automatically. Zero means a bootstrap is only ever started on request.
 	MinimumPopulation int
@@ -148,6 +151,13 @@ func (cfg *BootstrapConfig) Validate() error {
 		}
 	}
 
+	if cfg.NumResults < 1 {
+		return &coordt.ConfigurationError{
+			Component: "BootstrapConfig",
+			Err:       fmt.Errorf("number of results must be greater than zero"),
+		}
+	}
+
 	return nil
 }
 
@@ -161,6 +171,7 @@ func DefaultBootstrapConfig() *BootstrapConfig {
 		Timeout:            5 * time.Minute, // MAGIC
 		RequestConcurrency: 3,               // MAGIC
 		RequestTimeout:     time.Minute,     // MAGIC
+		NumResults:         20,              // MAGIC
 
 		MinimumPopulation: 10,          // MAGIC
 		RetryInterval:     time.Minute, // MAGIC
@@ -329,6 +340,7 @@ func (b *Bootstrap[K, N]) startQuery(ctx context.Context, now time.Time, seeds [
 	qryCfg.Concurrency = b.cfg.RequestConcurrency
 	qryCfg.RequestTimeout = b.cfg.RequestTimeout
 	qryCfg.Timeout = b.cfg.Timeout
+	qryCfg.NumResults = b.cfg.NumResults
 
 	qry, err := query.NewFindCloserQuery[K, N, coordt.NoMessage[K, N]](b.self, BootstrapActivityID, b.self.Key(), iter, seeds, qryCfg)
 	if err != nil {

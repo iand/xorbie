@@ -32,7 +32,7 @@ type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 type PoolConfig struct {
 	Concurrency      int           // the maximum number of queries that may be waiting for message responses at any one time
 	Timeout          time.Duration // the time to wait before terminating a query that is not making progress
-	Replication      int           // the 'k' parameter defined by Kademlia
+	Replication      int           // the number of results for a query added without one
 	QueryConcurrency int           // the maximum number of concurrent requests that each query may have in flight
 	RequestTimeout   time.Duration // the timeout queries should use for contacting a single node
 
@@ -91,7 +91,7 @@ func DefaultPoolConfig() *PoolConfig {
 	return &PoolConfig{
 		Concurrency:      3,
 		Timeout:          5 * time.Minute,
-		Replication:      20,
+		Replication:      20, // MAGIC
 		QueryConcurrency: 3,
 		RequestTimeout:   time.Minute,
 		Tracer:           coordt.NoopTracer(),
@@ -327,6 +327,7 @@ func (p *Pool[K, N, M]) addQuery(ctx context.Context, activityID coordt.Activity
 	qryCfg.Timeout = p.cfg.Timeout
 	qryCfg.Tracer = p.cfg.Tracer
 
+	qryCfg.NumResults = p.cfg.Replication
 	if numResults > 0 {
 		qryCfg.NumResults = numResults
 	}
@@ -355,6 +356,7 @@ func (p *Pool[K, N, M]) addFindCloserQuery(ctx context.Context, activityID coord
 	qryCfg.Timeout = p.cfg.Timeout
 	qryCfg.Tracer = p.cfg.Tracer
 
+	qryCfg.NumResults = p.cfg.Replication
 	if numResults > 0 {
 		qryCfg.NumResults = numResults
 	}
