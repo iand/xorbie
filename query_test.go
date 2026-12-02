@@ -957,7 +957,12 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
 		}
 
-		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
+		// one request at a time makes the lookup visit nodes strictly closest first, so the
+		// number it contacts does not depend on the order in which replies arrive
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.Query.RequestConcurrency = 1
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
@@ -965,7 +970,7 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 		closest, stats, err := c.QueryClosest(ctx, nodes[29].NodeID.Key(), nil, numResults)
 		require.NoError(t, err)
 		require.Len(t, closest, numResults)
-		require.Less(t, stats.Success, c.cfg.ReplicationFactor)
+		require.Equal(t, numResults, stats.Success)
 	})
 }
 
