@@ -484,3 +484,127 @@ func TestPoolReportsNextDue(t *testing.T) {
 	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
 	require.Equal(t, epoch.Add(30*time.Second).Add(cfg.RequestTimeout), state.(*StatePoolWaitingAtCapacity).NextDue)
 }
+
+// TestPoolPause checks that a paused query sends no further requests until it is resumed, while
+// still processing responses, finishing, timing out and stopping as a running query does.
+func TestPoolPause(t *testing.T) {
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	c := tiny.NewNode(0b00000010) // 2, closer to the target than a
+	activityID := coordt.ActivityID("paused")
+
+	// newPausedPool returns a pool allowing one query with one request in flight, holding a
+	// query that has sent its request to a and has then been paused.
+	newPausedPool := func(t *testing.T) (*Pool[tiny.Key, tiny.Node, tiny.Message], time.Duration) {
+		cfg := DefaultPoolConfig()
+		cfg.Concurrency = 1
+		cfg.QueryConcurrency = 1
+		cfg.Timeout = 3 * time.Minute
+		cfg.RequestTimeout = time.Hour
+
+		p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+		require.NoError(t, err)
+
+		state := p.Advance(context.Background(), epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+			ActivityID: activityID,
+			Target:     target,
+			Seed:       []tiny.Node{a},
+		})
+		require.IsType(t, &StatePoolFindCloser[tiny.Key, tiny.Node]{}, state)
+		require.True(t, p.Pause(activityID))
+		return p, cfg.Timeout
+	}
+
+	ctx := context.Background()
+
+	t.Run("unknown query", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+		require.False(t, p.Pause("other"))
+		require.False(t, p.Resume("other"))
+	})
+
+	t.Run("response processed without new request", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+
+		// a answers with a closer node, which a running query would contact next
+		state := p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+			ActivityID:  activityID,
+			NodeID:      a,
+			CloserNodes: []tiny.Node{c},
+		})
+		require.IsType(t, &StatePoolIdle{}, state)
+
+		stats, ok := p.Stats(activityID)
+		require.True(t, ok)
+		require.Equal(t, 1, stats.Requests)
+		require.Equal(t, 1, stats.Success)
+	})
+
+	t.Run("resume sends next request", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+		p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+			ActivityID:  activityID,
+			NodeID:      a,
+			CloserNodes: []tiny.Node{c},
+		})
+
+		require.True(t, p.Resume(activityID))
+		state := p.Advance(ctx, epoch, &EventPoolPoll{})
+		require.IsType(t, &StatePoolFindCloser[tiny.Key, tiny.Node]{}, state)
+		require.Equal(t, c, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+	})
+
+	t.Run("idle paused query frees pool slot", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+
+		// with its request outstanding the paused query holds the only slot
+		state := p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+			ActivityID: "second",
+			Target:     target,
+			Seed:       []tiny.Node{a},
+		})
+		require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+
+		// once the response arrives the paused query has nothing outstanding
+		state = p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+			ActivityID:  activityID,
+			NodeID:      a,
+			CloserNodes: []tiny.Node{c},
+		})
+		require.IsType(t, &StatePoolFindCloser[tiny.Key, tiny.Node]{}, state)
+		require.Equal(t, coordt.ActivityID("second"), state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).ActivityID)
+	})
+
+	t.Run("finishes when walk completes", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+
+		// a answers with nothing new, leaving nothing more to contact
+		state := p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+			ActivityID: activityID,
+			NodeID:     a,
+		})
+		require.IsType(t, &StatePoolQueryFinished[tiny.Key, tiny.Node]{}, state)
+	})
+
+	t.Run("times out", func(t *testing.T) {
+		p, timeout := newPausedPool(t)
+		p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+			ActivityID:  activityID,
+			NodeID:      a,
+			CloserNodes: []tiny.Node{c},
+		})
+
+		state := p.Advance(ctx, epoch, &EventPoolPoll{})
+		require.IsType(t, &StatePoolIdle{}, state)
+		require.Equal(t, epoch.Add(timeout), state.(*StatePoolIdle).NextDue)
+
+		state = p.Advance(ctx, epoch.Add(timeout+time.Second), &EventPoolPoll{})
+		require.IsType(t, &StatePoolQueryTimeout{}, state)
+	})
+
+	t.Run("stops", func(t *testing.T) {
+		p, _ := newPausedPool(t)
+		state := p.Advance(ctx, epoch, &EventPoolStopQuery{ActivityID: activityID})
+		require.IsType(t, &StatePoolQueryFinished[tiny.Key, tiny.Node]{}, state)
+	})
+}

@@ -679,6 +679,34 @@ func TestCoordinatorBootstrapsWhenRoutingTableEmpty(t *testing.T) {
 
 // stallRouter answers for every peer but one, which it accepts requests for and never
 // answers, blocking the caller until the request context is cancelled.
+type countingRouter struct {
+	coordt.Router[tiny.Key, tiny.Node, tiny.Message]
+	mu       sync.Mutex
+	requests int
+}
+
+func (r *countingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
+	r.add()
+	return r.Router.SendMessage(ctx, to, req, deadline)
+}
+
+func (r *countingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
+	r.add()
+	return r.Router.GetClosestNodes(ctx, to, target, deadline)
+}
+
+func (r *countingRouter) add() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests++
+}
+
+func (r *countingRouter) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.requests
+}
+
 type stallRouter struct {
 	coordt.Router[tiny.Key, tiny.Node, tiny.Message]
 	stall tiny.Node

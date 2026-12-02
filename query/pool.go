@@ -251,11 +251,37 @@ func (p *Pool[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qry *Qu
 			Stats:      st.Stats,
 		}, true
 	case *StateQueryWaitingAtCapacity:
-		p.queriesInFlight++
+		if !qry.idle() {
+			p.queriesInFlight++
+		}
 	case *StateQueryWaitingWithCapacity:
 		p.queriesInFlight++
 	}
 	return nil, false
+}
+
+// Pause stops the query with the given id from sending further requests until [Pool.Resume] is
+// called for it. Responses to requests already sent are still processed and the query's
+// timeout still applies. A paused query with no request awaiting a response does not count
+// towards [PoolConfig.Concurrency]. The result is false if no query with that id is running.
+func (p *Pool[K, N, M]) Pause(activityID coordt.ActivityID) bool {
+	qry, ok := p.queryIndex[activityID]
+	if !ok {
+		return false
+	}
+	qry.paused = true
+	return true
+}
+
+// Resume lets a query paused by [Pool.Pause] send requests again from the next advance of the
+// pool. The result is false if no query with that id is running.
+func (p *Pool[K, N, M]) Resume(activityID coordt.ActivityID) bool {
+	qry, ok := p.queryIndex[activityID]
+	if !ok {
+		return false
+	}
+	qry.paused = false
+	return true
 }
 
 func (p *Pool[K, N, M]) removeQuery(activityID coordt.ActivityID) {

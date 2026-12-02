@@ -271,6 +271,10 @@ func (p *QueryBehaviour[K, N, M]) reportDropped(ctx context.Context, ev Behaviou
 	return activityID
 }
 
+func (p *QueryBehaviour[K, N, M]) wake() {
+	signalReady(p.ready)
+}
+
 func (p *QueryBehaviour[K, N, M]) stopReadyTimer() {
 	p.performMu.Lock()
 	defer p.performMu.Unlock()
@@ -295,9 +299,13 @@ func (p *QueryBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourEve
 
 	defer func() { p.updateReadyStatus(performed) }()
 
-	// first send any pending query notifications
-	for _, w := range p.notifiers {
+	// first send any pending query notifications, resuming queries whose callers have caught up
+	for id, w := range p.notifiers {
 		w.DrainPending()
+		if w.paused && !w.backlogFull() {
+			p.pool.Resume(id)
+			w.paused = false
+		}
 	}
 
 	// drain queued outbound events before starting new work.
@@ -377,7 +385,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			// notification is a successful response, so the copy on the event counts it.
 			stats, _ := p.pool.Stats(ev.ActivityID)
 			stats.Success++
-			waiter.TryNotifyProgressed(ctx, &EventQueryProgressed[K, N, M]{
+			p.notifyProgressed(ctx, waiter, &EventQueryProgressed[K, N, M]{
 				NodeID:     ev.To,
 				ActivityID: ev.ActivityID,
 				Stats:      stats,
@@ -406,7 +414,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			// notification is a successful response, so the copy on the event counts it.
 			stats, _ := p.pool.Stats(ev.ActivityID)
 			stats.Success++
-			waiter.TryNotifyProgressed(ctx, &EventQueryProgressed[K, N, M]{
+			p.notifyProgressed(ctx, waiter, &EventQueryProgressed[K, N, M]{
 				NodeID:     ev.To,
 				ActivityID: ev.ActivityID,
 				Response:   ev.Response,
@@ -549,6 +557,16 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 	return nil, false
 }
 
+// notifyProgressed passes a progress event to the query's waiter and pauses the query once the
+// events held for a caller that is slow to read reach the waiter's backlog limit.
+func (p *QueryBehaviour[K, N, M]) notifyProgressed(ctx context.Context, waiter *queryNotifier[K, N, M, *EventQueryFinished[K, N]], ev *EventQueryProgressed[K, N, M]) {
+	waiter.TryNotifyProgressed(ctx, ev)
+	if !waiter.paused && waiter.backlogFull() {
+		p.pool.Pause(ev.ActivityID)
+		waiter.paused = true
+	}
+}
+
 // notifyQueryFinished tells the query's waiter that the query has ended and releases the
 // notifier held for it.
 func (p *QueryBehaviour[K, N, M]) notifyQueryFinished(ctx context.Context, ev *EventQueryFinished[K, N]) {
@@ -578,6 +596,13 @@ type queryNotifier[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N], E Term
 	monitor  QueryMonitor[K, N, M, E]
 	pending  []CtxEvent[*EventQueryProgressed[K, N, M]]
 	stopping bool
+
+	// paused records that the query was paused because the backlog reached its limit.
+	paused bool
+}
+
+func (w *queryNotifier[K, N, M, E]) backlogFull() bool {
+	return len(w.pending) >= max(cap(w.monitor.NotifyProgressed()), 1)
 }
 
 func (w *queryNotifier[K, N, M, E]) TryNotifyProgressed(ctx context.Context, ev *EventQueryProgressed[K, N, M]) bool {

@@ -193,6 +193,10 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// [QueryConfig.Concurrency], which is what bounds how many requests the query has out at
 	// once.
 	inFlight int
+
+	// paused indicates that the query sends no further requests until it is resumed. Responses
+	// to requests already sent are still processed, and the query's deadline still applies.
+	paused bool
 }
 
 // NewFindCloserQuery creates a query that asks each node it contacts for the nodes that node
@@ -342,7 +346,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	// TODO: if stalled then we should contact all remaining nodes that have not already been queried
 	atCapacity := func() bool {
-		return q.inFlight >= q.cfg.Concurrency
+		return q.paused || q.inFlight >= q.cfg.Concurrency
 	}
 
 	// get all the nodes in order of distance from the target
@@ -487,6 +491,11 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 		Target:       q.target,
 		ClosestNodes: q.targetNodes,
 	}
+}
+
+// idle reports whether the query is paused with no request awaiting a response.
+func (q *Query[K, N, M]) idle() bool {
+	return q.paused && q.inFlight == 0
 }
 
 // earliestNodeDeadline returns the earliest request deadline among the nodes the

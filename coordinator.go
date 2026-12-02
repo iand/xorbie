@@ -778,6 +778,9 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 				progressed = nil
 				continue
 			}
+			if w, ok := c.queryBehaviour.(interface{ wake() }); ok {
+				w.wake()
+			}
 			ctx, ev := wev.Ctx, wev.Event
 			c.cfg.Logger.Debug("query made progress", logAttrActivityID(activityID), logAttrNodeID(ev.NodeID), slog.Duration("elapsed", time.Since(ev.Stats.Start)), slog.Int("requests", ev.Stats.Requests), slog.Int("failures", ev.Stats.Failure))
 			lastStats = coordt.QueryStats{

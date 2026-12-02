@@ -843,6 +843,68 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 	})
 }
 
+// TestQuerySlowCallerPausesQuery checks that a query whose caller is slow to read its progress
+// events stops sending requests once the events held for the caller reach the limit, and
+// resumes once the caller catches up.
+func TestQuerySlowCallerPausesQuery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		// each node knows only its neighbours in the chain, so a lookup from the first
+		// node for the last walks the chain one response at a time
+		_, nodes, err := linearTopology(30)
+		require.NoError(t, err)
+
+		rtr := &countingRouter{Router: nodes[0].Router}
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		qb := c.queryBehaviour.(*QueryBehaviour[tiny.Key, tiny.Node, tiny.Message])
+		backlog := func() (int, bool) {
+			qb.performMu.Lock()
+			defer qb.performMu.Unlock()
+			for _, w := range qb.notifiers {
+				return len(w.pending), w.paused
+			}
+			return 0, false
+		}
+
+		// the caller blocks in its first callback, with a progress channel of one
+		release := make(chan struct{})
+		var seen int
+		var stats coordt.QueryStats
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			_, stats, err = c.QueryClosest(ctx, nodes[29].NodeID.Key(), func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
+				seen++
+				<-release
+				return nil
+			}, 1)
+			done <- err
+		}()
+
+		synctest.Wait()
+		pending, paused := backlog()
+		require.True(t, paused)
+		require.LessOrEqual(t, pending, 1+cfg.Query.RequestConcurrency)
+
+		// the paused query sends nothing more while the caller is blocked
+		blocked := rtr.count()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.Equal(t, blocked, rtr.count())
+
+		// once the caller reads again the query resumes and runs to the end
+		close(release)
+		require.NoError(t, <-done)
+		require.Greater(t, rtr.count(), blocked)
+		require.Equal(t, stats.Success, seen)
+	})
+}
+
 func TestQueryNotifierDrainPendingNoResend(t *testing.T) {
 	// A progressed channel with room for a single event.
 	waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](1)
