@@ -1091,7 +1091,7 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 
 	// newCoordinator returns a coordinator for the first of 40 nodes, which knows every other
 	// node, so each lookup has more than enough nodes to contact
-	newCoordinator := func(t *testing.T, ctx context.Context) (*Coordinator[tiny.Key, tiny.Node, tiny.Message], []*testPeer) {
+	newCoordinator := func(t *testing.T, ctx context.Context, opts ...func(*CoordinatorConfig[tiny.Key, tiny.Node, tiny.Message])) (*Coordinator[tiny.Key, tiny.Node, tiny.Message], []*testPeer) {
 		_, nodes, err := linearTopology(40)
 		require.NoError(t, err)
 
@@ -1101,6 +1101,9 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 			nodes[0].RoutingTable.AddNode(n.NodeID)
 			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
 			cfg.Routing.BootstrapPeers = append(cfg.Routing.BootstrapPeers, n.NodeID)
+		}
+		for _, opt := range opts {
+			opt(cfg)
 		}
 
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
@@ -1123,7 +1126,11 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 	t.Run("bootstrap", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx := kadtest.CtxBubble(t)
-			c, _ := newCoordinator(t, ctx)
+			// one request at a time makes the bootstrap visit nodes strictly closest first, so
+			// the number it contacts does not depend on the order in which replies arrive
+			c, _ := newCoordinator(t, ctx, func(cfg *CoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]) {
+				cfg.Routing.BootstrapRequestConcurrency = 1
+			})
 
 			rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 			c.SetRoutingNotifier(rn)
@@ -1133,8 +1140,7 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 			ev, err := rn.Expect(ctx, &EventBootstrapFinished{})
 			require.NoError(t, err)
 			stats := ev.(*EventBootstrapFinished).Stats
-			require.GreaterOrEqual(t, stats.Success, k)
-			require.Less(t, stats.Success, 20)
+			require.Equal(t, k, stats.Success)
 		})
 	})
 
