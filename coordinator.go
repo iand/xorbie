@@ -600,15 +600,16 @@ func (c *Coordinator[K, N, M]) PublishFollowUp(ctx context.Context, msg M) (coor
 	waiter := NewPublishWaiter[K, N, M](0) // zero capacity since awaitPublish ignores progress events
 	start := time.Now()
 
+	activityID := c.newActivityID()
 	c.publishBehaviour.Notify(ctx, &EventStartFollowUpPublish[K, N, M]{
-		ActivityID:        c.newActivityID(),
+		ActivityID:        activityID,
 		Target:            msg.Target(),
 		Message:           msg,
 		KnownClosestNodes: seeds,
 		Notify:            waiter,
 	})
 
-	return c.awaitPublish(ctx, waiter, start)
+	return c.awaitPublish(ctx, activityID, waiter, start)
 }
 
 // PublishStatic stores msg with the given nodes only, succeeding once quorum of them store the
@@ -634,8 +635,9 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 	waiter := NewPublishWaiter[K, N, M](0) // zero capacity since awaitPublish ignores progress events
 	start := time.Now()
 
+	activityID := c.newActivityID()
 	c.publishBehaviour.Notify(ctx, &EventStartStaticPublish[K, N, M]{
-		ActivityID: c.newActivityID(),
+		ActivityID: activityID,
 		Target:     msg.Target(),
 		Message:    msg,
 		Nodes:      nodes,
@@ -643,7 +645,7 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 		Notify:     waiter,
 	})
 
-	return c.awaitPublish(ctx, waiter, start)
+	return c.awaitPublish(ctx, activityID, waiter, start)
 }
 
 // PublishOptimistic stores msg with nodes close to its key, storing with each node as the lookup
@@ -680,8 +682,9 @@ func (c *Coordinator[K, N, M]) PublishOptimistic(ctx context.Context, msg M) (co
 	waiter := NewPublishWaiter[K, N, M](0) // zero capacity since awaitPublish ignores progress events
 	start := time.Now()
 
+	activityID := c.newActivityID()
 	c.publishBehaviour.Notify(ctx, &EventStartOptimisticPublish[K, N, M]{
-		ActivityID:        c.newActivityID(),
+		ActivityID:        activityID,
 		Target:            msg.Target(),
 		Message:           msg,
 		KnownClosestNodes: seeds,
@@ -689,17 +692,17 @@ func (c *Coordinator[K, N, M]) PublishOptimistic(ctx context.Context, msg M) (co
 		Notify:            waiter,
 	})
 
-	return c.awaitPublish(ctx, waiter, start)
+	return c.awaitPublish(ctx, activityID, waiter, start)
 }
 
 // awaitPublish blocks until the publish the waiter belongs to has finished and reports what it
 // did, measured from start. Whether the counts it reports amount to a success is left to the
 // caller, since the number of nodes a record must reach differs by network.
-func (c *Coordinator[K, N, M]) awaitPublish(ctx context.Context, waiter *PublishWaiter[K, N, M], start time.Time) (coordt.PublishStats, error) {
+func (c *Coordinator[K, N, M]) awaitPublish(ctx context.Context, activityID coordt.ActivityID, waiter *PublishWaiter[K, N, M], start time.Time) (coordt.PublishStats, error) {
 	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.awaitPublish")
 	defer span.End()
 
-	ev, err := c.waitForPublish(ctx, waiter)
+	ev, err := c.waitForPublish(ctx, activityID, waiter)
 	if err != nil {
 		return coordt.PublishStats{Start: start, End: time.Now()}, err
 	}
@@ -736,6 +739,7 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 	for {
 		select {
 		case <-ctx.Done():
+			c.queryBehaviour.Notify(context.WithoutCancel(ctx), &EventStopQuery{ActivityID: activityID})
 			return nil, lastStats, ctx.Err()
 
 		case wev, more := <-progressed:
@@ -805,11 +809,12 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 }
 
 // waitForPublish blocks until the publish the waiter belongs to reports that it has finished
-// and returns the event it finished with.
-func (c *Coordinator[K, N, M]) waitForPublish(ctx context.Context, waiter *PublishWaiter[K, N, M]) (*EventPublishFinished[K, N], error) {
+// and returns the event it finished with. A publish whose caller stops waiting is stopped.
+func (c *Coordinator[K, N, M]) waitForPublish(ctx context.Context, activityID coordt.ActivityID, waiter *PublishWaiter[K, N, M]) (*EventPublishFinished[K, N], error) {
 	for {
 		select {
 		case <-ctx.Done():
+			c.publishBehaviour.Notify(context.WithoutCancel(ctx), &EventStopQuery{ActivityID: activityID})
 			return nil, ctx.Err()
 		case wev, more := <-waiter.Finished():
 			if !more {

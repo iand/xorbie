@@ -407,11 +407,11 @@ type StatePoolPublishFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 	QueryStats query.QueryStats // the stats of the lookup that found the nodes, zero if none was run
 }
 
-// StatePoolPublishFailure indicates that the publish operation with the id ActivityID could not
-// be started. Error carries the reason it could not start.
+// StatePoolPublishFailure indicates that the publish operation with the id ActivityID ended without
+// finishing, because it could not start, ran out of time or was stopped. Error carries the reason.
 type StatePoolPublishFailure struct {
-	ActivityID coordt.ActivityID // the id of the publish operation that could not start
-	Error      error             // the error that prevented it from starting
+	ActivityID coordt.ActivityID // the id of the publish operation that ended
+	Error      error             // the reason the publish ended
 }
 
 // StatePoolIdle means that the publish [Pool] is not managing any publish

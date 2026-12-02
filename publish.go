@@ -2,6 +2,7 @@ package xorbie
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -774,7 +775,11 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 	case *publish.StatePoolPublishFailure:
 		b.pollAgain = true
 
-		b.cfg.Logger.Warn("publish failed to start", logAttrActivityID(st.ActivityID), logAttrError(st.Error))
+		if errors.Is(st.Error, publish.ErrPublishStopped) {
+			b.cfg.Logger.Debug("publish stopped", logAttrActivityID(st.ActivityID))
+		} else {
+			b.cfg.Logger.Warn("publish failed", logAttrActivityID(st.ActivityID), logAttrError(st.Error))
+		}
 
 		waiter, ok := b.notifiers[st.ActivityID]
 		if ok {

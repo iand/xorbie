@@ -17,6 +17,7 @@ import (
 	"github.com/iand/xorbie/internal/tiny"
 	"github.com/iand/xorbie/keystore"
 	"github.com/iand/xorbie/netsize"
+	"github.com/iand/xorbie/publish"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -377,6 +378,127 @@ func TestCoordinatorTimesOutIdleQuery(t *testing.T) {
 		if elapsed := time.Since(start); elapsed < ccfg.Query.RequestTimeout {
 			t.Errorf("query ended after %s, want at least %s", elapsed, ccfg.Query.RequestTimeout)
 		}
+	})
+}
+
+// TestCoordinatorCancelledQueryFreesItsSlot checks that a query whose caller stops waiting is
+// stopped, so the next query can start without waiting for the first to time out.
+func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
+	testCases := []struct {
+		name  string
+		query func(ctx context.Context, c *Coordinator[tiny.Key, tiny.Node, tiny.Message], target tiny.Key) error
+	}{
+		{
+			name: "closest",
+			query: func(ctx context.Context, c *Coordinator[tiny.Key, tiny.Node, tiny.Message], target tiny.Key) error {
+				_, _, err := c.QueryClosest(ctx, target, nil, 20)
+				return err
+			},
+		},
+		{
+			name: "message",
+			query: func(ctx context.Context, c *Coordinator[tiny.Key, tiny.Node, tiny.Message], target tiny.Key) error {
+				_, _, err := c.QueryMessage(ctx, tiny.Message{Content: "find", TargetKey: target}, nil, 20)
+				return err
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				_, nodes, err := linearTopology(3)
+				require.NoError(t, err)
+
+				// a node handler sends one request at a time, so each query is aimed at a node
+				// of its own and cannot be held up behind the other's request
+				rt, err := triert.New(nodes[0].NodeID, nil)
+				require.NoError(t, err)
+				require.True(t, rt.AddNode(nodes[1].NodeID))
+				require.True(t, rt.AddNode(nodes[2].NodeID))
+
+				ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+
+				// one query at a time, so a query that is never stopped holds up the next, and
+				// one request per query, so each contacts only the node nearest its target
+				ccfg.Query.Concurrency = 1
+				ccfg.Query.RequestConcurrency = 1
+
+				rtr := &silentRouter{}
+
+				c, err := NewCoordinator(nodes[0].NodeID, rtr, rt, ccfg)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+				// the first query sends its one request and waits on it
+				firstCtx, cancelFirst := context.WithCancel(ctx)
+				firstErr := make(chan error, 1)
+				go func() { firstErr <- tc.query(firstCtx, c, nodes[1].NodeID.Key()) }()
+				synctest.Wait()
+				require.Equal(t, []tiny.Node{nodes[1].NodeID}, rtr.contacts())
+
+				// the caller gives up
+				cancelFirst()
+				require.ErrorIs(t, <-firstErr, context.Canceled)
+
+				// the second query is sent at once rather than after the first times out
+				secondCtx, cancelSecond := context.WithCancel(ctx)
+				defer cancelSecond()
+				go func() { _ = tc.query(secondCtx, c, nodes[2].NodeID.Key()) }()
+				synctest.Wait()
+				require.Equal(t, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID}, rtr.contacts())
+			})
+		})
+	}
+}
+
+// TestCoordinatorCancelledPublishFreesItsSlot checks that a publish whose caller stops waiting is
+// stopped, so a publish held behind it starts without waiting for it to time out.
+func TestCoordinatorCancelledPublishFreesItsSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(5)
+		require.NoError(t, err)
+
+		rtr := &silentRouter{}
+
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		msg := tiny.Message{Content: "store this", TargetKey: nodes[4].NodeID.Key()}
+
+		// fill every active publish slot with a publish to a node that never answers
+		active := publish.DefaultPoolConfig().Concurrency
+		require.Less(t, active, len(nodes)-1)
+
+		heldCtx, cancelHeld := context.WithCancel(ctx)
+		heldErrs := make(chan error, active)
+		for i := range active {
+			to := nodes[i+1].NodeID
+			go func() {
+				_, err := c.PublishStatic(heldCtx, msg, []tiny.Node{to}, 1)
+				heldErrs <- err
+			}()
+		}
+		synctest.Wait()
+		require.Len(t, rtr.contacts(), active)
+
+		// their callers give up
+		cancelHeld()
+		for range active {
+			require.ErrorIs(t, <-heldErrs, context.Canceled)
+		}
+
+		// the next publish is started at once rather than after the others time out
+		nextCtx, cancelNext := context.WithCancel(ctx)
+		defer cancelNext()
+		go func() { _, _ = c.PublishStatic(nextCtx, msg, []tiny.Node{nodes[len(nodes)-1].NodeID}, 1) }()
+		synctest.Wait()
+		require.Len(t, rtr.contacts(), active+1)
 	})
 }
 
