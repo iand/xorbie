@@ -931,10 +931,10 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 		// a node has been included in the routing table
 		r.counterAdditions.Add(ctx, 1)
 
-		// notify other routing state machines that there is a new node in the routing table
-		r.Notify(ctx, &EventRoutingUpdated[K, N]{
-			NodeID: st.NodeID,
-		})
+		// add the new node to the probe list
+		if next, ok := r.advanceProbe(ctx, now, &routing.EventProbeAdd[K, N]{NodeID: st.NodeID}); ok {
+			r.pendingOutbound = append(r.pendingOutbound, next)
+		}
 
 		// return the event to notify outwards too
 		span.SetAttributes(attribute.String("out_event", "EventRoutingUpdated"))
@@ -987,9 +987,9 @@ func (r *RoutingBehaviour[K, N]) advanceProbe(ctx context.Context, now time.Time
 		})
 
 		// add the node to the inclusion list for a second chance
-		r.Notify(ctx, &EventAddNode[K, N]{
-			NodeID: st.NodeID,
-		})
+		if next, ok := r.advanceInclude(ctx, now, &routing.EventIncludeAddCandidate[K, N]{NodeID: st.NodeID}); ok {
+			r.pendingOutbound = append(r.pendingOutbound, next)
+		}
 
 	case *routing.StateProbeWaitingAtCapacity:
 		// the probe state machine is waiting for responses for checks and the maximum number of concurrent checks has been reached.

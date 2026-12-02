@@ -904,3 +904,86 @@ func TestRoutingBehaviourTracksBootstrapResults(t *testing.T) {
 		t.Errorf("got %d samples, want %d", est.Samples, want)
 	}
 }
+
+// scriptedSM is a state machine that reports first on its first advance and then on every
+// later advance, recording the events it receives. It calls fill once, before its first advance
+// returns, to stand in for events arriving from other goroutines during that advance.
+type scriptedSM[E any, S any] struct {
+	first    S
+	then     S
+	fill     func()
+	advanced bool
+	Received []E
+}
+
+func (s *scriptedSM[E, S]) Advance(ctx context.Context, now time.Time, ev E) S {
+	s.Received = append(s.Received, ev)
+	if s.advanced {
+		return s.then
+	}
+	s.advanced = true
+	if s.fill != nil {
+		s.fill()
+	}
+	return s.first
+}
+
+// TestRoutingFollowUpsSurviveFullQueue checks that the follow-up one routing state machine
+// produces for another reaches it while the behaviour's inbound queue is full.
+func TestRoutingFollowUpsSurviveFullQueue(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	_, nodes, err := linearTopology(4)
+	require.NoError(t, err)
+
+	self := nodes[0].NodeID
+	candidate := nodes[3].NodeID
+
+	cfg := DefaultRoutingConfig[tiny.Key, tiny.Node]()
+	cfg.QueueCapacity = 4
+
+	var b *RoutingBehaviour[tiny.Key, tiny.Node]
+	fill := func() {
+		for range cfg.QueueCapacity {
+			b.Notify(ctx, &EventRoutingPoll{})
+		}
+	}
+
+	t.Run("included node reaches probe", func(t *testing.T) {
+		include := &scriptedSM[routing.IncludeEvent, routing.IncludeState]{
+			first: &routing.StateIncludeRoutingUpdated[tiny.Key, tiny.Node]{NodeID: candidate},
+			then:  &routing.StateIncludeIdle{},
+			fill:  fill,
+		}
+		probe := &scriptedSM[routing.ProbeEvent, routing.ProbeState]{
+			first: &routing.StateProbeIdle{},
+			then:  &routing.StateProbeIdle{},
+		}
+		b, err = ComposeRoutingBehaviour(self, idleBootstrap(), include, probe, idleExplore(), cfg)
+		require.NoError(t, err)
+
+		b.Notify(ctx, &EventAddNode[tiny.Key, tiny.Node]{NodeID: candidate})
+		DrainBehaviour(t, ctx, b)
+
+		require.Contains(t, probe.Received, routing.ProbeEvent(&routing.EventProbeAdd[tiny.Key, tiny.Node]{NodeID: candidate}))
+	})
+
+	t.Run("removed node reaches include", func(t *testing.T) {
+		include := &scriptedSM[routing.IncludeEvent, routing.IncludeState]{
+			first: &routing.StateIncludeIdle{},
+			then:  &routing.StateIncludeIdle{},
+		}
+		probe := &scriptedSM[routing.ProbeEvent, routing.ProbeState]{
+			first: &routing.StateProbeNodeFailure[tiny.Key, tiny.Node]{NodeID: candidate},
+			then:  &routing.StateProbeIdle{},
+			fill:  fill,
+		}
+		b, err = ComposeRoutingBehaviour(self, idleBootstrap(), include, probe, idleExplore(), cfg)
+		require.NoError(t, err)
+
+		b.Notify(ctx, &EventNotifyNonConnectivity[tiny.Key, tiny.Node]{NodeID: candidate})
+		DrainBehaviour(t, ctx, b)
+
+		require.Contains(t, include.Received, routing.IncludeEvent(&routing.EventIncludeAddCandidate[tiny.Key, tiny.Node]{NodeID: candidate}))
+	})
+}
