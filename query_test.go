@@ -388,11 +388,12 @@ func TestQueryTimeoutUnblocksWaitForQuery(t *testing.T) {
 		// nodes to contact rather than by running out of time
 		cfg.Query.RequestTimeout = time.Hour
 
-		// the coordinator is closed immediately so the test drives the query behaviour
+		// the event loop is stopped immediately so the test drives the query behaviour
 		// itself rather than racing the event loop
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
-		require.NoError(t, c.Close())
+		c.stopEventLoop()
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](5)
 
@@ -440,11 +441,12 @@ func TestQueryDeadlockRegression(t *testing.T) {
 
 	// it would be better to just work with the queryBehaviour in this test.
 	// However, we want to test as many parts as possible and waitForQuery
-	// is defined on the coordinator. Therfore, we instantiate a coordinator
-	// and close it immediately to manually control state machine progression.
+	// is defined on the coordinator. Therefore, we instantiate a coordinator
+	// and stop its event loop immediately to control state machine progression.
 	c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
 	require.NoError(t, err)
-	require.NoError(t, c.Close()) // close immediately so that we control the state machine progression
+	c.stopEventLoop()
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 	// define a function that produces success messages
 	successMsg := func(to tiny.Node, closer ...tiny.Node) *EventSendMessageSuccess[tiny.Key, tiny.Node, tiny.Message] {

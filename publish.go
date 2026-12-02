@@ -374,6 +374,12 @@ func NewPublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	return b, nil
 }
 
+func (b *PublishBehaviour[K, N, M]) stopReadyTimer() {
+	b.performMu.Lock()
+	defer b.performMu.Unlock()
+	b.readyTimer.Disarm()
+}
+
 func (b *PublishBehaviour[K, N, M]) Ready() <-chan struct{} {
 	return b.ready
 }

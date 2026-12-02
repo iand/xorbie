@@ -22,6 +22,10 @@ import (
 	"github.com/iand/xorbie/routing"
 )
 
+// ErrClosed is the error returned by an operation that was running when the coordinator was
+// closed, or that was started after it was closed.
+var ErrClosed = errors.New("coordinator closed")
+
 // A Coordinator coordinates the state machines that comprise a Kademlia DHT
 type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// self is the node id of the system the dht is running on
@@ -34,6 +38,11 @@ type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// from this channel to wait until resources of this coordinator were
 	// cleaned up
 	done chan struct{}
+
+	// closed is closed once Close has stopped the coordinator, releasing every operation
+	// waiting on it.
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	// cfg is a copy of the optional configuration supplied to the dht
 	cfg CoordinatorConfig[K, N, M]
@@ -338,6 +347,7 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		nse:    nse,
 		cancel: cancel,
 		done:   make(chan struct{}),
+		closed: make(chan struct{}),
 
 		networkBehaviour: networkBehaviour,
 		routingBehaviour: routingBehaviour,
@@ -352,15 +362,33 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	return d, nil
 }
 
-// Close cleans up all resources associated with this Coordinator.
+// Close cleans up all resources associated with this Coordinator. An operation waiting when
+// Close is called, or started afterwards, returns [ErrClosed]. It is safe to call Close more
+// than once.
 func (c *Coordinator[K, N, M]) Close() error {
+	c.closeOnce.Do(func() {
+		c.stopEventLoop()
+
+		// the event loop has exited so no further work can be dispatched to the
+		// node handlers, stop them and release their goroutines
+		c.networkBehaviour.Close()
+
+		// nothing performs the behaviours any more, so their ready timers have nothing to wake
+		for _, b := range []Behaviour[BehaviourEvent, BehaviourEvent]{c.routingBehaviour, c.queryBehaviour, c.publishBehaviour} {
+			if s, ok := b.(interface{ stopReadyTimer() }); ok {
+				s.stopReadyTimer()
+			}
+		}
+
+		close(c.closed)
+	})
+	return nil
+}
+
+// stopEventLoop stops the event loop and waits for it to exit.
+func (c *Coordinator[K, N, M]) stopEventLoop() {
 	c.cancel()
 	<-c.done
-
-	// the event loop has exited so no further work can be dispatched to the
-	// node handlers, stop them and release their goroutines
-	c.networkBehaviour.Close()
-	return nil
 }
 
 // ID returns the node id the coordinator runs on.
@@ -742,6 +770,9 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 			c.queryBehaviour.Notify(context.WithoutCancel(ctx), &EventStopQuery{ActivityID: activityID})
 			return nil, lastStats, ctx.Err()
 
+		case <-c.closed:
+			return nil, lastStats, ErrClosed
+
 		case wev, more := <-progressed:
 			if !more {
 				progressed = nil
@@ -809,13 +840,16 @@ func (c *Coordinator[K, N, M]) waitForQuery(ctx context.Context, activityID coor
 }
 
 // waitForPublish blocks until the publish the waiter belongs to reports that it has finished
-// and returns the event it finished with. A publish whose caller stops waiting is stopped.
+// and returns the event it finished with. A publish whose caller stops waiting is stopped, and
+// one still waiting when the coordinator closes returns [ErrClosed].
 func (c *Coordinator[K, N, M]) waitForPublish(ctx context.Context, activityID coordt.ActivityID, waiter *PublishWaiter[K, N, M]) (*EventPublishFinished[K, N], error) {
 	for {
 		select {
 		case <-ctx.Done():
 			c.publishBehaviour.Notify(context.WithoutCancel(ctx), &EventStopQuery{ActivityID: activityID})
 			return nil, ctx.Err()
+		case <-c.closed:
+			return nil, ErrClosed
 		case wev, more := <-waiter.Finished():
 			if !more {
 				return nil, ctx.Err()

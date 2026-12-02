@@ -454,6 +454,89 @@ func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
 	}
 }
 
+// TestCoordinatorCloseEndsRunningOperations checks that an operation waiting when the
+// coordinator closes returns ErrClosed, even when its own context never ends.
+func TestCoordinatorCloseEndsRunningOperations(t *testing.T) {
+	testCases := []struct {
+		name string
+		op   func(c *Coordinator[tiny.Key, tiny.Node, tiny.Message], nodes []*testPeer) error
+	}{
+		{
+			name: "query",
+			op: func(c *Coordinator[tiny.Key, tiny.Node, tiny.Message], nodes []*testPeer) error {
+				_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, 20)
+				return err
+			},
+		},
+		{
+			name: "publish",
+			op: func(c *Coordinator[tiny.Key, tiny.Node, tiny.Message], nodes []*testPeer) error {
+				msg := tiny.Message{Content: "store this", TargetKey: nodes[1].NodeID.Key()}
+				_, err := c.PublishStatic(context.Background(), msg, []tiny.Node{nodes[1].NodeID}, 1)
+				return err
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, nodes, err := linearTopology(2)
+				require.NoError(t, err)
+
+				rtr := &silentRouter{}
+
+				c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
+				require.NoError(t, err)
+
+				// the operation sends its request and waits on a node that never answers
+				errc := make(chan error, 1)
+				go func() { errc <- tc.op(c, nodes) }()
+				synctest.Wait()
+				require.Len(t, rtr.contacts(), 1)
+
+				require.NoError(t, c.Close())
+				require.ErrorIs(t, <-errc, ErrClosed)
+			})
+		})
+	}
+}
+
+// TestCoordinatorOperationsAfterClose checks that an operation started after the coordinator
+// has closed returns ErrClosed at once rather than waiting on an event loop that has gone.
+func TestCoordinatorOperationsAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, nodes, err := linearTopology(2)
+		require.NoError(t, err)
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
+		require.NoError(t, err)
+		require.NoError(t, c.Close())
+
+		// closing again is harmless
+		require.NoError(t, c.Close())
+
+		ctx := context.Background()
+		target := nodes[1].NodeID.Key()
+		msg := tiny.Message{Content: "store this", TargetKey: target}
+
+		_, _, err = c.QueryClosest(ctx, target, nil, 20)
+		require.ErrorIs(t, err, ErrClosed)
+
+		_, _, err = c.QueryMessage(ctx, msg, nil, 20)
+		require.ErrorIs(t, err, ErrClosed)
+
+		_, err = c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID}, 1)
+		require.ErrorIs(t, err, ErrClosed)
+
+		_, err = c.PublishFollowUp(ctx, msg)
+		require.ErrorIs(t, err, ErrClosed)
+
+		_, err = c.Publish(ctx, msg)
+		require.ErrorIs(t, err, ErrClosed)
+	})
+}
+
 // TestCoordinatorCancelledPublishFreesItsSlot checks that a publish whose caller stops waiting is
 // stopped, so a publish held behind it starts without waiting for it to time out.
 func TestCoordinatorCancelledPublishFreesItsSlot(t *testing.T) {

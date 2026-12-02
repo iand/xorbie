@@ -271,6 +271,12 @@ func (p *QueryBehaviour[K, N, M]) reportDropped(ctx context.Context, ev Behaviou
 	return activityID
 }
 
+func (p *QueryBehaviour[K, N, M]) stopReadyTimer() {
+	p.performMu.Lock()
+	defer p.performMu.Unlock()
+	p.readyTimer.Disarm()
+}
+
 // Ready returns a channel that signals when the query behaviour is ready to
 // perform work.
 func (p *QueryBehaviour[K, N, M]) Ready() <-chan struct{} {

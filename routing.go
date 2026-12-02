@@ -551,6 +551,12 @@ func (r *RoutingBehaviour[K, N]) Notify(ctx context.Context, ev BehaviourEvent) 
 	signalReady(r.ready)
 }
 
+func (r *RoutingBehaviour[K, N]) stopReadyTimer() {
+	r.performMu.Lock()
+	defer r.performMu.Unlock()
+	r.readyTimer.Disarm()
+}
+
 func (r *RoutingBehaviour[K, N]) Ready() <-chan struct{} {
 	return r.ready
 }
