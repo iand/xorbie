@@ -39,6 +39,9 @@ var (
 // SkipRemaining, Query skips all visiting all remaining nodes. Otherwise, if the function returns a non-nil error,
 // Query stops entirely and returns that error.
 //
+// The ctx argument is the context under which the node's response was handled, not the context
+// passed to the query. A function that waits on its caller selects on the caller's context.
+//
 // The stats argument contains statistics on the progress of the query so far.
 //
 // K is the key type, N the node type and M the message type the query operates on.
