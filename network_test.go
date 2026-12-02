@@ -3,6 +3,7 @@ package xorbie
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -146,6 +147,95 @@ func (r *blockingRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny
 func (r *blockingRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
 	<-r.release
 	return nil, nil
+}
+
+// slowExitRouter holds every request until its context ends, then takes a second more to
+// return, and records that a request has returned.
+type slowExitRouter struct {
+	entered  chan struct{}
+	returned atomic.Bool
+}
+
+var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*slowExitRouter)(nil)
+
+func newSlowExitRouter() *slowExitRouter {
+	return &slowExitRouter{entered: make(chan struct{}, 1)}
+}
+
+func (r *slowExitRouter) wait(ctx context.Context) error {
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	time.Sleep(time.Second)
+	r.returned.Store(true)
+	return ctx.Err()
+}
+
+func (r *slowExitRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
+	return tiny.Message{}, r.wait(ctx)
+}
+
+func (r *slowExitRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
+	return nil, r.wait(ctx)
+}
+
+// TestNetworkBehaviourCloseWaitsForHandlers checks that Close ends a request that is part way
+// through being sent and returns only once its node handler has exited.
+func TestNetworkBehaviourCloseWaitsForHandlers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(2)
+		require.NoError(t, err)
+
+		rtr := newSlowExitRouter()
+		b, err := NewNetworkBehaviour(rtr, DefaultNetworkConfig())
+		require.NoError(t, err)
+
+		// the request's own context stays live, so only Close can end the send
+		b.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
+			ActivityID: "test",
+			To:         nodes[1].NodeID,
+			Target:     nodes[1].NodeID.Key(),
+			Notify:     NotifyFunc[BehaviourEvent](func(ctx context.Context, ev BehaviourEvent) {}),
+		})
+		<-rtr.entered
+
+		b.Close()
+
+		require.True(t, rtr.returned.Load(), "Close returned while a node handler was still in the router")
+	})
+}
+
+// TestNetworkBehaviourNotifyAfterClose checks that a request given to a closed behaviour is
+// reported back as dropped and does not start a node handler.
+func TestNetworkBehaviourNotifyAfterClose(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	_, nodes, err := linearTopology(2)
+	require.NoError(t, err)
+
+	b, err := NewNetworkBehaviour(&promptRouter{}, DefaultNetworkConfig())
+	require.NoError(t, err)
+	b.Close()
+
+	var failures []*EventGetCloserNodesFailure[tiny.Key, tiny.Node]
+	b.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
+		ActivityID: "test",
+		To:         nodes[1].NodeID,
+		Target:     nodes[1].NodeID.Key(),
+		Notify: NotifyFunc[BehaviourEvent](func(ctx context.Context, ev BehaviourEvent) {
+			if fev, ok := ev.(*EventGetCloserNodesFailure[tiny.Key, tiny.Node]); ok {
+				failures = append(failures, fev)
+			}
+		}),
+	})
+
+	require.Zero(t, b.handlerCount())
+	require.Len(t, failures, 1)
+	require.ErrorIs(t, failures[0].Err, ErrRequestDropped)
 }
 
 // TestNetworkBehaviourKeepsBusyNodeHandlers checks that a node handler with a request still

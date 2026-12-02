@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -113,6 +115,9 @@ type NetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 
 	nodeHandlersMu sync.Mutex
 	nodeHandlers   map[string]*NodeHandler[K, N, M]
+
+	// closed records that Close has run, after which no node handler is created.
+	closed bool
 
 	// slots limits the number of requests queued or in flight across all node handlers
 	slots *slots
@@ -285,6 +290,10 @@ func (b *NetworkBehaviour[K, N, M]) notifyHandler(ctx context.Context, to N, ev 
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 
+	if b.closed {
+		return false
+	}
+
 	nh, ok := b.nodeHandlers[to.String()]
 	if !ok {
 		nh = NewNodeHandler(to, b.rtr, b.slots, &b.cfg, b.evictIdle)
@@ -338,16 +347,21 @@ func (b *NetworkBehaviour[K, N, M]) Perform(ctx context.Context) (BehaviourEvent
 	return nil, false
 }
 
-// Close stops all the node handlers managed by the behaviour, releasing the
-// goroutines they use to send messages. It is safe to call Close more than once.
+// Close stops all the node handlers managed by the behaviour and waits for their goroutines to
+// exit. It is safe to call Close more than once.
 func (b *NetworkBehaviour[K, N, M]) Close() {
 	b.nodeHandlersMu.Lock()
-	defer b.nodeHandlersMu.Unlock()
+	b.closed = true
+	handlers := slices.Collect(maps.Values(b.nodeHandlers))
+	clear(b.nodeHandlers)
+	b.nodeHandlersMu.Unlock()
 
-	for _, nh := range b.nodeHandlers {
+	for _, nh := range handlers {
 		nh.Close()
 	}
-	clear(b.nodeHandlers)
+	for _, nh := range handlers {
+		<-nh.done
+	}
 }
 
 // A NodeHandler sends requests to a single node, one at a time, from a goroutine of its
@@ -371,7 +385,10 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	idleTimeout time.Duration
 	onIdle      func(*NodeHandler[K, N, M]) bool
 
-	stop     chan struct{}
+	// stopped is cancelled by Close, which ends the handler's goroutine and any request it is
+	// sending.
+	stopped  context.Context
+	stop     context.CancelFunc
 	stopOnce sync.Once
 
 	// done is closed when the handler's goroutine has exited.
@@ -389,9 +406,9 @@ func NewNodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self 
 		pending:     make(chan CtxEvent[NodeHandlerRequest], cfg.NodeCapacity),
 		idleTimeout: cfg.IdleTimeout,
 		onIdle:      onIdle,
-		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
 	}
+	h.stopped, h.stop = context.WithCancel(context.Background())
 
 	go h.run()
 
@@ -409,11 +426,11 @@ func (h *NodeHandler[K, N, M]) run() {
 
 	for {
 		select {
-		case <-h.stop:
+		case <-h.stopped.Done():
 			return
 		case ce := <-h.pending:
 			if ce.Ctx.Err() == nil {
-				h.send(ce.Ctx, ce.Event)
+				h.sendUntilStopped(ce.Ctx, ce.Event)
 			}
 			h.release()
 			idle.Reset(h.idleTimeout)
@@ -455,6 +472,13 @@ func (h *NodeHandler[K, N, M]) Notify(ctx context.Context, ev NodeHandlerRequest
 func (h *NodeHandler[K, N, M]) release() {
 	h.nodeSlots.release()
 	h.slots.release()
+}
+
+func (h *NodeHandler[K, N, M]) sendUntilStopped(ctx context.Context, ev NodeHandlerRequest) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(h.stopped, cancel)()
+	h.send(ctx, ev)
 }
 
 func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) {
@@ -511,7 +535,7 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 // has accepted but not yet sent. It is safe to call Close more than once.
 func (h *NodeHandler[K, N, M]) Close() {
 	h.stopOnce.Do(func() {
-		close(h.stop)
+		h.stop()
 
 		// release the capacity held by the requests that will now never be sent
 		for {

@@ -454,6 +454,30 @@ func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
 	}
 }
 
+// TestCoordinatorCloseWaitsForRequests checks that Close returns only once a request that is
+// part way through being sent has left the router.
+func TestCoordinatorCloseWaitsForRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, nodes, err := linearTopology(2)
+		require.NoError(t, err)
+
+		rtr := newSlowExitRouter()
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
+		require.NoError(t, err)
+
+		errc := make(chan error, 1)
+		go func() {
+			_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, 20)
+			errc <- err
+		}()
+		<-rtr.entered
+
+		require.NoError(t, c.Close())
+		require.True(t, rtr.returned.Load(), "Close returned while a request was still in the router")
+		require.ErrorIs(t, <-errc, ErrClosed)
+	})
+}
+
 // TestCoordinatorCloseEndsRunningOperations checks that an operation waiting when the
 // coordinator closes returns ErrClosed, even when its own context never ends.
 func TestCoordinatorCloseEndsRunningOperations(t *testing.T) {
