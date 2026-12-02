@@ -608,3 +608,49 @@ func TestPoolPause(t *testing.T) {
 		require.IsType(t, &StatePoolQueryFinished[tiny.Key, tiny.Node]{}, state)
 	})
 }
+
+// TestPoolAddQueryFailure checks that a query that cannot be added is reported as failed, and
+// that the query already running under the same id is unaffected.
+func TestPoolAddQueryFailure(t *testing.T) {
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	activityID := coordt.ActivityID("dup")
+
+	testCases := []struct {
+		name string
+		add  PoolEvent
+	}{
+		{
+			name: "find closer",
+			add:  &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: activityID, Target: target, Seed: []tiny.Node{a}},
+		},
+		{
+			name: "message",
+			add:  &EventPoolAddQuery[tiny.Key, tiny.Node, tiny.Message]{ActivityID: activityID, Target: target, Message: tiny.Message{Content: "msg"}, Seed: []tiny.Node{a}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), DefaultPoolConfig())
+			require.NoError(t, err)
+
+			state := p.Advance(ctx, epoch, tc.add)
+			require.NotNil(t, state)
+			_, failed := state.(*StatePoolQueryFailure)
+			require.False(t, failed)
+
+			// a second query under the same id cannot be added
+			state = p.Advance(ctx, epoch, tc.add)
+			require.IsType(t, &StatePoolQueryFailure{}, state)
+			stf := state.(*StatePoolQueryFailure)
+			require.Equal(t, activityID, stf.ActivityID)
+			require.ErrorIs(t, stf.Error, ErrDuplicateQuery)
+
+			// the first query is still running
+			_, ok := p.Stats(activityID)
+			require.True(t, ok)
+		})
+	}
+}

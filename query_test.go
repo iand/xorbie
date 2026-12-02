@@ -15,6 +15,7 @@ import (
 	"github.com/iand/xorbie/internal/kadtest"
 	"github.com/iand/xorbie/internal/tiny"
 	"github.com/iand/xorbie/netsize"
+	"github.com/iand/xorbie/query"
 )
 
 func TestQueryConfigValidate(t *testing.T) {
@@ -798,8 +799,9 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 		_, nodes, err := linearTopology(6)
 		require.NoError(t, err)
 
-		// the node nearest the target never answers, so the query is still running when the
-		// caller gives up
+		// the target node is known to the first node but never answers, so the query is still
+		// running when the caller's context is cancelled
+		nodes[0].RoutingTable.AddNode(nodes[5].NodeID)
 		rtr := &stallRouter{Router: nodes[0].Router, stall: nodes[5].NodeID}
 
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
@@ -818,7 +820,7 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 		}
 
 		// the caller reads the first event and then stops reading until its context ends,
-		// with a channel of one, so the responses that follow are held in the backlog
+		// with a channel of two, so the responses that follow are held in the backlog
 		queryCtx, cancel := context.WithCancel(ctx)
 		reading := make(chan struct{})
 		markReading := sync.OnceFunc(func() { close(reading) })
@@ -828,7 +830,7 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 				markReading()
 				<-queryCtx.Done()
 				return nil
-			}, 1)
+			}, 2)
 			done <- err
 		}()
 
@@ -850,13 +852,17 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := kadtest.CtxBubble(t)
 
-		// each node knows only its neighbours in the chain, so a lookup from the first
-		// node for the last walks the chain one response at a time
+		// each node knows only its neighbours in the chain, so a lookup from the first node
+		// walks the chain one response at a time
 		_, nodes, err := linearTopology(30)
 		require.NoError(t, err)
 
-		rtr := &countingRouter{Router: nodes[0].Router}
+		// the target node is known to the first node but does not answer before its request
+		// times out, so the lookup cannot finish until the walk is done
+		nodes[0].RoutingTable.AddNode(nodes[29].NodeID)
+		rtr := &countingRouter{Router: &stallRouter{Router: nodes[0].Router, stall: nodes[29].NodeID}}
 		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.Query.RequestTimeout = 3 * time.Second
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
@@ -871,7 +877,8 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 			return 0, false
 		}
 
-		// the caller blocks in its first callback, with a progress channel of one
+		// the caller blocks in its first callback, with a progress channel of two
+		const numResults = 2
 		release := make(chan struct{})
 		var seen int
 		var stats coordt.QueryStats
@@ -882,18 +889,18 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 				seen++
 				<-release
 				return nil
-			}, 1)
+			}, numResults)
 			done <- err
 		}()
 
 		synctest.Wait()
 		pending, paused := backlog()
 		require.True(t, paused)
-		require.LessOrEqual(t, pending, 1+cfg.Query.RequestConcurrency)
+		require.LessOrEqual(t, pending, numResults+cfg.Query.RequestConcurrency)
 
 		// the paused query does not send requests while the caller is blocked
 		blocked := rtr.count()
-		time.Sleep(5 * time.Second)
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.Equal(t, blocked, rtr.count())
 
@@ -932,5 +939,89 @@ func TestQueryNotifierDrainPendingNoResend(t *testing.T) {
 	case ce := <-waiter.Progressed():
 		t.Fatalf("progressed event was redelivered: %v", ce.Event.ActivityID)
 	default:
+	}
+}
+
+// TestQueryClosestHonoursNumResults checks that a lookup stops at the number of results its
+// caller asked for rather than at the default.
+func TestQueryClosestHonoursNumResults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(30)
+		require.NoError(t, err)
+
+		// the first node knows every other node, so the lookup has more than enough to contact
+		for _, n := range nodes[1:] {
+			nodes[0].RoutingTable.AddNode(n.NodeID)
+			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
+		}
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		const numResults = 5
+		closest, stats, err := c.QueryClosest(ctx, nodes[29].NodeID.Key(), nil, numResults)
+		require.NoError(t, err)
+		require.Len(t, closest, numResults)
+		require.Less(t, stats.Success, c.cfg.ReplicationFactor)
+	})
+}
+
+// TestQueryBehaviourFailedStartFinishesWaiter checks that a query that cannot start because its
+// id is in use ends its waiter with an error at once, and leaves the running query's waiter alone.
+func TestQueryBehaviourFailedStartFinishesWaiter(t *testing.T) {
+	testCases := []struct {
+		name        string
+		firstWaiter bool // whether the running query has a waiter of its own
+	}{
+		{name: "running query has waiter", firstWaiter: true},
+		{name: "running query has no waiter", firstWaiter: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			_, nodes, err := linearTopology(3)
+			require.NoError(t, err)
+
+			b, err := NewQueryBehaviour[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, nil)
+			require.NoError(t, err)
+
+			start := func(w *QueryWaiter[tiny.Key, tiny.Node, tiny.Message]) {
+				ev := &EventStartFindCloserQuery[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID:        "same",
+					Target:            nodes[2].NodeID.Key(),
+					KnownClosestNodes: []tiny.Node{nodes[1].NodeID},
+				}
+				if w != nil {
+					ev.Notify = w
+				}
+				b.Notify(ctx, ev)
+				PerformWhileReady(t, ctx, b)
+			}
+
+			var first *QueryWaiter[tiny.Key, tiny.Node, tiny.Message]
+			if tc.firstWaiter {
+				first = NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](1)
+			}
+			start(first)
+
+			second := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](1)
+			start(second)
+
+			wev := kadtest.ReadItem(t, ctx, second.Finished())
+			require.ErrorIs(t, wev.Event.Err, query.ErrDuplicateQuery)
+
+			if tc.firstWaiter {
+				select {
+				case <-first.Finished():
+					t.Fatal("running query's waiter was finished")
+				default:
+				}
+			}
+		})
 	}
 }

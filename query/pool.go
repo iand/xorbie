@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,6 +11,9 @@ import (
 
 	"github.com/iand/xorbie/coordt"
 )
+
+// ErrDuplicateQuery is returned when a query is added under an id already in use by another query.
+var ErrDuplicateQuery = errors.New("query id already in use")
 
 type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// self is the node id of the system the pool is running on
@@ -123,10 +127,13 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 
 	switch tev := ev.(type) {
 	case *EventPoolAddFindCloserQuery[K, N]:
-		p.addFindCloserQuery(ctx, tev.ActivityID, tev.Target, tev.Seed, tev.NumResults)
+		if err := p.addFindCloserQuery(ctx, tev.ActivityID, tev.Target, tev.Seed, tev.NumResults); err != nil {
+			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
+		}
 	case *EventPoolAddQuery[K, N, M]:
-		p.addQuery(ctx, tev.ActivityID, tev.Target, tev.Message, tev.Seed, tev.NumResults)
-		// TODO: return error as state
+		if err := p.addQuery(ctx, tev.ActivityID, tev.Target, tev.Message, tev.Seed, tev.NumResults); err != nil {
+			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
+		}
 	case *EventPoolStopQuery:
 		if qry, ok := p.queryIndex[tev.ActivityID]; ok {
 			state, terminal := p.advanceQuery(ctx, now, qry, &EventQueryCancel{})
@@ -310,7 +317,7 @@ func (p *Pool[K, N, M]) Stats(activityID coordt.ActivityID) (QueryStats, bool) {
 // TODO: remove target argument and use msg.Target
 func (p *Pool[K, N, M]) addQuery(ctx context.Context, activityID coordt.ActivityID, target K, msg M, knownClosestNodes []N, numResults int) error {
 	if _, exists := p.queryIndex[activityID]; exists {
-		return fmt.Errorf("query id already in use")
+		return ErrDuplicateQuery
 	}
 	iter := NewClosestNodesIter[K, N](target)
 
@@ -338,7 +345,7 @@ func (p *Pool[K, N, M]) addQuery(ctx context.Context, activityID coordt.Activity
 // addQuery adds a find closer query to the pool, returning the new query id
 func (p *Pool[K, N, M]) addFindCloserQuery(ctx context.Context, activityID coordt.ActivityID, target K, knownClosestNodes []N, numResults int) error {
 	if _, exists := p.queryIndex[activityID]; exists {
-		return fmt.Errorf("query id already in use")
+		return ErrDuplicateQuery
 	}
 	iter := NewClosestNodesIter[K, N](target)
 
@@ -419,6 +426,14 @@ type StatePoolQueryTimeout struct {
 }
 
 // poolState() ensures that only Pool states can be assigned to the PoolState interface.
+// StatePoolQueryFailure indicates that the query with the id ActivityID could not be added to the
+// pool.
+type StatePoolQueryFailure struct {
+	ActivityID coordt.ActivityID // the id of the query that could not be added
+	Error      error             // the reason the query could not be added
+}
+
+func (*StatePoolQueryFailure) poolState()         {}
 func (*StatePoolIdle) poolState()                 {}
 func (*StatePoolFindCloser[K, N]) poolState()     {}
 func (*StatePoolSendMessage[K, N, M]) poolState() {}

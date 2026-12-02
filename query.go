@@ -356,20 +356,28 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 
 	switch ev := pev.Event.(type) {
 	case *EventStartFindCloserQuery[K, N, M]:
+		if p.activityInUse(pev.Ctx, ev.ActivityID, ev.Notify) {
+			return nil, false
+		}
 		cmd = &query.EventPoolAddFindCloserQuery[K, N]{
 			ActivityID: ev.ActivityID,
 			Target:     ev.Target,
 			Seed:       ev.KnownClosestNodes,
+			NumResults: ev.NumResults,
 		}
 		if ev.Notify != nil {
 			p.notifiers[ev.ActivityID] = &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: ev.Notify}
 		}
 	case *EventStartMessageQuery[K, N, M]:
+		if p.activityInUse(pev.Ctx, ev.ActivityID, ev.Notify) {
+			return nil, false
+		}
 		cmd = &query.EventPoolAddQuery[K, N, M]{
 			ActivityID: ev.ActivityID,
 			Target:     ev.Target,
 			Message:    ev.Message,
 			Seed:       ev.KnownClosestNodes,
+			NumResults: ev.NumResults,
 		}
 		if ev.Notify != nil {
 			p.notifiers[ev.ActivityID] = &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: ev.Notify}
@@ -548,6 +556,16 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 			Stats:      st.Stats,
 			Err:        coordt.ErrQueryTimeout,
 		})
+	case *query.StatePoolQueryFailure:
+		p.cfg.Logger.Warn("query could not start", logAttrActivityID(st.ActivityID), logAttrError(st.Error))
+
+		// the state carries no due time, so the pool must be advanced again to report when the
+		// remaining queries are next due
+		p.pollAgain = true
+		p.notifyQueryFinished(ctx, &EventQueryFinished[K, N]{
+			ActivityID: st.ActivityID,
+			Err:        st.Error,
+		})
 	case *query.StatePoolIdle:
 		// nothing to do
 		p.nextDue = st.NextDue
@@ -564,6 +582,18 @@ func (p *QueryBehaviour[K, N, M]) notifyProgressed(ctx context.Context, waiter *
 		p.pool.Pause(ev.ActivityID)
 		waiter.paused = true
 	}
+}
+
+func (p *QueryBehaviour[K, N, M]) activityInUse(ctx context.Context, activityID coordt.ActivityID, monitor QueryMonitor[K, N, M, *EventQueryFinished[K, N]]) bool {
+	if _, exists := p.notifiers[activityID]; !exists {
+		return false
+	}
+	p.cfg.Logger.Warn("query could not start", logAttrActivityID(activityID), logAttrError(query.ErrDuplicateQuery))
+	if monitor != nil {
+		n := &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: monitor}
+		n.NotifyFinished(ctx, &EventQueryFinished[K, N]{ActivityID: activityID, Err: query.ErrDuplicateQuery})
+	}
+	return true
 }
 
 // notifyQueryFinished tells the query's waiter that the query has ended and releases the
