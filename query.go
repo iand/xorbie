@@ -35,7 +35,8 @@ type QueryConfig[K kad.Key[K], N kad.NodeID[K]] struct {
 	// QueueCapacity is the maximum number of events that may be waiting to be processed by
 	// the behaviour. Events arriving when the queue is full are dropped. It must be larger
 	// than [NetworkConfig.Capacity], since a node handler queues a response here before
-	// releasing the capacity it held, so that many responses can be waiting at once.
+	// releasing the capacity it held, so that many responses can be waiting at once. A
+	// [Coordinator] keeps that many slots for responses, so other events are dropped first.
 	QueueCapacity int
 
 	// Concurrency is the maximum number of queries that may be waiting for message responses at any one time.

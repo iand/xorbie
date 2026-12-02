@@ -987,3 +987,66 @@ func TestRoutingFollowUpsSurviveFullQueue(t *testing.T) {
 		require.Contains(t, include.Received, routing.IncludeEvent(&routing.EventIncludeAddCandidate[tiny.Key, tiny.Node]{NodeID: candidate}))
 	})
 }
+
+// TestRoutingProbeResponseSurvivesNotificationFlood checks that a probe response is accepted
+// while the routing queue is full of connectivity notifications, so the node that answered stays
+// in the routing table.
+func TestRoutingProbeResponseSurvivesNotificationFlood(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.Network.Capacity = 2
+		cfg.Routing.QueueCapacity = 4
+		cfg.Routing.ProbeCheckInterval = 2 * time.Second
+		cfg.Routing.ConnectivityCheckTimeout = 2 * time.Second
+
+		// the event loop is stopped so the test drives the routing behaviour itself
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
+		require.NoError(t, err)
+		c.stopEventLoop()
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		rb := c.routingBehaviour.(*RoutingBehaviour[tiny.Key, tiny.Node])
+
+		// the linear topology puts the second node in the first node's routing table
+		checked := nodes[1].NodeID
+		rb.Notify(ctx, &EventRoutingUpdated[tiny.Key, tiny.Node]{NodeID: checked})
+		DrainBehaviour(t, ctx, rb)
+
+		time.Sleep(cfg.Routing.ProbeCheckInterval + time.Second)
+		var probe *EventOutboundGetCloserNodes[tiny.Key, tiny.Node]
+		for _, ev := range PerformWhileReady(t, ctx, rb) {
+			if oev, ok := ev.(*EventOutboundGetCloserNodes[tiny.Key, tiny.Node]); ok && oev.ActivityID == routing.ProbeActivityID {
+				probe = oev
+			}
+		}
+		require.NotNil(t, probe)
+		require.Equal(t, checked, probe.To)
+
+		// inbound requests from other nodes fill the queue with connectivity notifications
+		for range cfg.Routing.QueueCapacity {
+			rb.Notify(ctx, &EventNotifyConnectivity[tiny.Key, tiny.Node]{NodeID: nodes[2].NodeID})
+		}
+
+		// the checked node answers
+		probe.Notify.Notify(ctx, &EventGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+			ActivityID:  probe.ActivityID,
+			To:          probe.To,
+			Target:      probe.Target,
+			CloserNodes: []tiny.Node{nodes[2].NodeID},
+		})
+		DrainBehaviour(t, ctx, rb)
+
+		// a dropped response would leave the check to pass its deadline and remove the node
+		time.Sleep(cfg.Routing.ConnectivityCheckTimeout + time.Second)
+		rb.Notify(ctx, &EventRoutingPoll{})
+		DrainBehaviour(t, ctx, rb)
+
+		_, found := nodes[0].RoutingTable.GetNode(checked.Key())
+		require.True(t, found, "node that answered was removed from the routing table")
+	})
+}

@@ -413,3 +413,61 @@ func TestInboundQueueBoundsItsLength(t *testing.T) {
 	require.True(t, q.empty())
 	require.Zero(t, q.depth.Load())
 }
+
+// TestInboundQueueReserve checks that events other than node responses are refused once only
+// the reserved slots remain, while node responses may use the whole queue.
+func TestInboundQueueReserve(t *testing.T) {
+	other := CtxEvent[BehaviourEvent]{Ctx: context.Background(), Event: &EventRoutingPoll{}}
+	response := CtxEvent[BehaviourEvent]{Ctx: context.Background(), Event: &EventGetCloserNodesSuccess[tiny.Key, tiny.Node]{}}
+
+	testCases := []struct {
+		name    string
+		reserve int
+		events  []CtxEvent[BehaviourEvent]
+		want    []bool
+	}{
+		{
+			name:    "no reserve",
+			reserve: 0,
+			events:  []CtxEvent[BehaviourEvent]{other, other, other, other, other, response},
+			want:    []bool{true, true, true, true, false, false},
+		},
+		{
+			name:    "other events stop at reserve",
+			reserve: 2,
+			events:  []CtxEvent[BehaviourEvent]{other, other, other},
+			want:    []bool{true, true, false},
+		},
+		{
+			name:    "responses fill reserve",
+			reserve: 2,
+			events:  []CtxEvent[BehaviourEvent]{other, other, response, response, response},
+			want:    []bool{true, true, true, true, false},
+		},
+		{
+			name:    "responses take free slots first",
+			reserve: 2,
+			events:  []CtxEvent[BehaviourEvent]{response, response, other, other, response},
+			want:    []bool{true, true, false, false, true},
+		},
+		{
+			name:    "whole queue reserved",
+			reserve: 4,
+			events:  []CtxEvent[BehaviourEvent]{other, response},
+			want:    []bool{false, true},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := newInboundQueue(4)
+			q.setReserve(tc.reserve)
+
+			got := make([]bool, 0, len(tc.events))
+			for _, ce := range tc.events {
+				got = append(got, q.enqueue(ce))
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

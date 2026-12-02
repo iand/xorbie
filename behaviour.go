@@ -24,6 +24,10 @@ type inboundQueue struct {
 	events   []CtxEvent[BehaviourEvent]
 	capacity int
 
+	// reserve is the number of slots kept free for node responses, which other events may
+	// not fill.
+	reserve int
+
 	// depth holds the number of queued events so that a metric callback can read it
 	// without taking the lock.
 	depth atomic.Int64
@@ -41,7 +45,11 @@ func (q *inboundQueue) enqueue(ce CtxEvent[BehaviourEvent]) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if len(q.events) >= q.capacity {
+	limit := q.capacity
+	if _, ok := ce.Event.(NodeHandlerResponse); !ok {
+		limit -= q.reserve
+	}
+	if len(q.events) >= limit {
 		return false
 	}
 
@@ -65,6 +73,13 @@ func (q *inboundQueue) dequeue() (CtxEvent[BehaviourEvent], bool) {
 	q.depth.Store(int64(len(q.events)))
 
 	return ce, true
+}
+
+// setReserve keeps n slots of the queue free for node responses.
+func (q *inboundQueue) setReserve(n int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.reserve = n
 }
 
 // empty reports whether the queue holds no events.

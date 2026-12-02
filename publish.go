@@ -35,7 +35,8 @@ type PublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	// QueueCapacity is the maximum number of events that may be waiting to be processed by
 	// the behaviour. Events arriving when the queue is full are dropped. It must be larger
 	// than [NetworkConfig.Capacity], since a node handler queues a response here before
-	// releasing the capacity it held, so that many responses can be waiting at once.
+	// releasing the capacity it held, so that many responses can be waiting at once. A
+	// [Coordinator] keeps that many slots for responses, so other events are dropped first.
 	QueueCapacity int
 
 	// VerifyResponse reports whether a node's reply to a stored record shows that it stored

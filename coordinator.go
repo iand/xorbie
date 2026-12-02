@@ -144,8 +144,8 @@ func (cfg *CoordinatorConfig[K, N, M]) Validate() error {
 	}
 
 	// A node handler queues a response with a behaviour before releasing the network
-	// capacity its request held, so a behaviour whose queue is no larger than that capacity
-	// drops responses it should have been able to accept.
+	// capacity its request held, so each queue keeps that many slots for responses and needs
+	// at least one more for other events.
 	for _, c := range []struct {
 		component string
 		capacity  int
@@ -333,6 +333,10 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	if err != nil {
 		return nil, fmt.Errorf("publish behaviour: %w", err)
 	}
+
+	queryBehaviour.inbound.setReserve(cfg.Network.Capacity)
+	routingBehaviour.inbound.setReserve(cfg.Network.Capacity)
+	publishBehaviour.inbound.setReserve(cfg.Network.Capacity)
 
 	ctx, cancel := context.WithCancel(context.Background())
 
