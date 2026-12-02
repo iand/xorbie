@@ -965,6 +965,29 @@ func TestCoordinatorPublishStaticReportsNoLookup(t *testing.T) {
 	})
 }
 
+// TestCoordinatorPublishStaticNilVerifyResponse checks that a publish whose VerifyResponse is nil
+// counts every reply as stored.
+func TestCoordinatorPublishStaticNilVerifyResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.Publish.VerifyResponse = nil
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
+		stats, err := c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID}, 2)
+		require.NoError(t, err)
+		require.Equal(t, 2, stats.StoreSuccess)
+	})
+}
+
 // regionRecordContent tags the messages a region publish sends, so the recording router can pick
 // them out from the survey's find-closer traffic.
 const regionRecordContent = "region-record"

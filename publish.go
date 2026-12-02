@@ -40,8 +40,8 @@ type PublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	QueueCapacity int
 
 	// VerifyResponse reports whether a node's reply to a stored record shows that it stored
-	// the record, returning a nil error when it did. A nil VerifyResponse takes every reply
-	// that is not itself an error as a success.
+	// the record, returning a nil error when it did. When VerifyResponse is nil, every reply
+	// that is not itself an error counts as a success.
 	VerifyResponse func(req, resp M) error
 
 	// OptimisticIndividualCertainty is how sure an optimistic publish must be that a node it
@@ -313,6 +313,9 @@ func NewPublishBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		notifiers: make(map[coordt.ActivityID]*queryNotifier[K, N, M, *EventPublishFinished[K, N]]),
 		inbound:   newInboundQueue(cfg.QueueCapacity),
 		ready:     make(chan struct{}, 1),
+	}
+	if b.cfg.VerifyResponse == nil {
+		b.cfg.VerifyResponse = func(req, resp M) error { return nil }
 	}
 
 	var err error
