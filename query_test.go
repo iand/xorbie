@@ -691,6 +691,158 @@ func TestQueryBehaviourTracksQueryResults(t *testing.T) {
 	}
 }
 
+// TestQueryNotifierOrder checks that progress events reach the reader in the order they were
+// sent, whether they pass straight to the channel or wait in the notifier's backlog.
+func TestQueryNotifierOrder(t *testing.T) {
+	type op struct {
+		send  string // send a progress event with this id
+		read  int    // read this many events from the channel
+		drain bool   // drain the backlog
+	}
+
+	testCases := []struct {
+		name     string
+		capacity int
+		ops      []op
+		want     []string // ids read, in order
+		backlog  int      // events left in the backlog at the end
+	}{
+		{
+			name:     "room in channel",
+			capacity: 2,
+			ops:      []op{{send: "1"}, {send: "2"}, {read: 2}},
+			want:     []string{"1", "2"},
+		},
+		{
+			name:     "full channel holds event",
+			capacity: 1,
+			ops:      []op{{send: "1"}, {send: "2"}, {read: 1}},
+			want:     []string{"1"},
+			backlog:  1,
+		},
+		{
+			name:     "new event queued behind backlog",
+			capacity: 1,
+			ops:      []op{{send: "1"}, {send: "2"}, {send: "3"}, {read: 1}, {send: "4"}, {read: 1}, {drain: true}, {read: 1}, {drain: true}, {read: 1}},
+			want:     []string{"1", "2", "3", "4"},
+		},
+		{
+			name:     "drain fills free room in order",
+			capacity: 2,
+			ops:      []op{{send: "1"}, {send: "2"}, {send: "3"}, {send: "4"}, {send: "5"}, {read: 2}, {drain: true}, {read: 2}},
+			want:     []string{"1", "2", "3", "4"},
+			backlog:  1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](tc.capacity)
+			n := &queryNotifier[tiny.Key, tiny.Node, tiny.Message, *EventQueryFinished[tiny.Key, tiny.Node]]{monitor: waiter}
+			ctx := context.Background()
+
+			var got []string
+			for _, o := range tc.ops {
+				switch {
+				case o.send != "":
+					n.TryNotifyProgressed(ctx, &EventQueryProgressed[tiny.Key, tiny.Node, tiny.Message]{ActivityID: coordt.ActivityID(o.send)})
+				case o.read > 0:
+					for range o.read {
+						got = append(got, string((<-waiter.Progressed()).Event.ActivityID))
+					}
+				case o.drain:
+					n.DrainPending()
+				}
+			}
+
+			require.Equal(t, tc.want, got)
+			require.Len(t, n.pending, tc.backlog)
+		})
+	}
+}
+
+// TestQueryNotifierFinish checks that finishing delivers the backlog that fits, closes the
+// progress channel, sends the terminal event and refuses later progress events.
+func TestQueryNotifierFinish(t *testing.T) {
+	waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](2)
+	n := &queryNotifier[tiny.Key, tiny.Node, tiny.Message, *EventQueryFinished[tiny.Key, tiny.Node]]{monitor: waiter}
+	ctx := context.Background()
+
+	for _, id := range []string{"1", "2", "3"} {
+		n.TryNotifyProgressed(ctx, &EventQueryProgressed[tiny.Key, tiny.Node, tiny.Message]{ActivityID: coordt.ActivityID(id)})
+	}
+
+	// make room for one held event before finishing
+	require.Equal(t, coordt.ActivityID("1"), (<-waiter.Progressed()).Event.ActivityID)
+
+	n.NotifyFinished(ctx, &EventQueryFinished[tiny.Key, tiny.Node]{ActivityID: "done"})
+
+	var got []string
+	for ce := range waiter.Progressed() {
+		got = append(got, string(ce.Event.ActivityID))
+	}
+	require.Equal(t, []string{"2", "3"}, got)
+	require.Equal(t, coordt.ActivityID("done"), (<-waiter.Finished()).Event.ActivityID)
+
+	require.False(t, n.TryNotifyProgressed(ctx, &EventQueryProgressed[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "late"}))
+	require.Empty(t, n.pending)
+}
+
+// TestQueryBacklogReleasedWhenCallerGoes checks that the progress events held for a caller that
+// has stopped reading are released once the caller's context ends, rather than kept for the
+// life of the query.
+func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(6)
+		require.NoError(t, err)
+
+		// the node nearest the target never answers, so the query is still running when the
+		// caller gives up
+		rtr := &stallRouter{Router: nodes[0].Router, stall: nodes[5].NodeID}
+
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		qb := c.queryBehaviour.(*QueryBehaviour[tiny.Key, tiny.Node, tiny.Message])
+		held := func() int {
+			qb.performMu.Lock()
+			defer qb.performMu.Unlock()
+			n := 0
+			for _, w := range qb.notifiers {
+				n += len(w.pending)
+			}
+			return n + len(qb.notifiers)
+		}
+
+		// the caller reads the first event and then stops reading until its context ends,
+		// with a channel of one, so the responses that follow are held in the backlog
+		queryCtx, cancel := context.WithCancel(ctx)
+		reading := make(chan struct{})
+		markReading := sync.OnceFunc(func() { close(reading) })
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := c.QueryClosest(queryCtx, nodes[5].NodeID.Key(), func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
+				markReading()
+				<-queryCtx.Done()
+				return nil
+			}, 1)
+			done <- err
+		}()
+
+		<-reading
+		synctest.Wait()
+		require.Positive(t, held())
+
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		synctest.Wait()
+		require.Zero(t, held())
+	})
+}
+
 func TestQueryNotifierDrainPendingNoResend(t *testing.T) {
 	// A progressed channel with room for a single event.
 	waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](1)

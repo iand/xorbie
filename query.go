@@ -585,6 +585,13 @@ func (w *queryNotifier[K, N, M, E]) TryNotifyProgressed(ctx context.Context, ev 
 		return false
 	}
 	ce := CtxEvent[*EventQueryProgressed[K, N, M]]{Ctx: ctx, Event: ev}
+
+	w.DrainPending()
+	if len(w.pending) > 0 {
+		w.pending = append(w.pending, ce)
+		return false
+	}
+
 	select {
 	case w.monitor.NotifyProgressed() <- ce:
 		return true
