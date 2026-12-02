@@ -299,7 +299,7 @@ func (p *QueryBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourEve
 
 	defer func() { p.updateReadyStatus(performed) }()
 
-	// first send any pending query notifications, resuming queries whose callers have caught up
+	// first send any pending query notifications
 	for id, w := range p.notifiers {
 		w.DrainPending()
 		if w.paused && !w.backlogFull() {
@@ -557,8 +557,6 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 	return nil, false
 }
 
-// notifyProgressed passes a progress event to the query's waiter and pauses the query once the
-// events held for a caller that is slow to read reach the waiter's backlog limit.
 func (p *QueryBehaviour[K, N, M]) notifyProgressed(ctx context.Context, waiter *queryNotifier[K, N, M, *EventQueryFinished[K, N]], ev *EventQueryProgressed[K, N, M]) {
 	waiter.TryNotifyProgressed(ctx, ev)
 	if !waiter.paused && waiter.backlogFull() {
@@ -597,7 +595,7 @@ type queryNotifier[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N], E Term
 	pending  []CtxEvent[*EventQueryProgressed[K, N, M]]
 	stopping bool
 
-	// paused records that the query was paused because the backlog reached its limit.
+	// paused records that the backlog reached its limit and the query was paused.
 	paused bool
 }
 
@@ -606,7 +604,7 @@ func (w *queryNotifier[K, N, M, E]) backlogFull() bool {
 }
 
 func (w *queryNotifier[K, N, M, E]) TryNotifyProgressed(ctx context.Context, ev *EventQueryProgressed[K, N, M]) bool {
-	if w.stopping {
+	if w.stopping || w.monitor.NotifyProgressed() == nil {
 		return false
 	}
 	ce := CtxEvent[*EventQueryProgressed[K, N, M]]{Ctx: ctx, Event: ev}
@@ -644,7 +642,9 @@ func (w *queryNotifier[K, N, M, E]) DrainPending() {
 func (w *queryNotifier[K, N, M, E]) NotifyFinished(ctx context.Context, ev E) {
 	w.stopping = true
 	w.DrainPending()
-	close(w.monitor.NotifyProgressed())
+	if progressed := w.monitor.NotifyProgressed(); progressed != nil {
+		close(progressed)
+	}
 
 	select {
 	case w.monitor.NotifyFinished() <- CtxEvent[E]{Ctx: ctx, Event: ev}:

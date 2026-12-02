@@ -439,7 +439,7 @@ func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
 				synctest.Wait()
 				require.Equal(t, []tiny.Node{nodes[1].NodeID}, rtr.contacts())
 
-				// the caller gives up
+				// the caller's context is cancelled
 				cancelFirst()
 				require.ErrorIs(t, <-firstErr, context.Canceled)
 
@@ -570,7 +570,7 @@ func TestCoordinatorCancelledPublishFreesItsSlot(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, rtr.contacts(), active)
 
-		// their callers give up
+		// their callers' contexts are cancelled
 		cancelHeld()
 		for range active {
 			require.ErrorIs(t, <-heldErrs, context.Canceled)

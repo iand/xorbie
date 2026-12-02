@@ -180,7 +180,8 @@ type QueryMonitor[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N], E Termi
 	// NotifyProgressed returns a channel that can be used to send notification that a
 	// query has made progress. If the notification cannot be sent then it will be
 	// queued and retried at a later time. If the query completes before the progress
-	// notification can be sent the notification will be discarded.
+	// notification can be sent the notification will be discarded. A monitor that returns a nil
+	// channel is not sent progress notifications.
 	NotifyProgressed() chan<- CtxEvent[*EventQueryProgressed[K, N, M]]
 
 	// NotifyFinished returns a channel that can be used to send the notification that a

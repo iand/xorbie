@@ -194,8 +194,7 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// once.
 	inFlight int
 
-	// paused indicates that the query sends no further requests until it is resumed. Responses
-	// to requests already sent are still processed, and the query's deadline still applies.
+	// paused prevents the query from sending new requests.
 	paused bool
 }
 
@@ -493,7 +492,6 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	}
 }
 
-// idle reports whether the query is paused with no request awaiting a response.
 func (q *Query[K, N, M]) idle() bool {
 	return q.paused && q.inFlight == 0
 }

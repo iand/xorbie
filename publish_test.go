@@ -71,6 +71,72 @@ func TestPublishBehaviourContactsAllSeeds(t *testing.T) {
 	require.ElementsMatch(t, seeds, contacted, "expected every seed to be sent the record")
 }
 
+// TestPublishBehaviourDoesNotHoldUnreadProgress checks that the behaviour does not hold progress
+// events for a publish whose waiter has no progress channel.
+func TestPublishBehaviourDoesNotHoldUnreadProgress(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	_, nodes, err := linearTopology(6)
+	require.NoError(t, err)
+
+	self := nodes[0].NodeID
+
+	pool, err := publish.NewPool[tiny.Key, tiny.Node, tiny.Message](self, nil)
+	require.NoError(t, err)
+
+	b, err := NewPublishBehaviour(pool, self, nil, nil)
+	require.NoError(t, err)
+
+	seeds := []tiny.Node{nodes[1].NodeID, nodes[2].NodeID, nodes[3].NodeID, nodes[4].NodeID, nodes[5].NodeID}
+	msg := tiny.Message{Content: "store"}
+	waiter := NewPublishWaiter[tiny.Key, tiny.Node, tiny.Message](0)
+
+	b.Notify(ctx, &EventStartStaticPublish[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID: "test",
+		Target:     msg.Target(),
+		Message:    msg,
+		Nodes:      seeds,
+		Quorum:     len(seeds),
+		Notify:     waiter,
+	})
+
+	var sends []*EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]
+	for _, ev := range PerformWhileReady(t, ctx, b) {
+		if oev, ok := ev.(*EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]); ok {
+			sends = append(sends, oev)
+		}
+	}
+	require.Len(t, sends, len(seeds))
+
+	pending := func() int {
+		b.performMu.Lock()
+		defer b.performMu.Unlock()
+		if w, ok := b.notifiers["test"]; ok {
+			return len(w.pending)
+		}
+		return 0
+	}
+
+	// every node stores the record, and after each response nothing is held for the waiter
+	for _, oev := range sends {
+		b.Notify(ctx, &EventSendMessageSuccess[tiny.Key, tiny.Node, tiny.Message]{
+			ActivityID: oev.ActivityID,
+			Request:    oev.Message,
+			To:         oev.To,
+			Response:   tiny.Message{},
+		})
+		PerformWhileReady(t, ctx, b)
+		require.Zero(t, pending())
+	}
+
+	select {
+	case wev := <-waiter.Finished():
+		require.NotNil(t, wev.Event)
+	default:
+		t.Fatal("publish did not finish")
+	}
+}
+
 // TestPublishBehaviourReportsDroppedPublishStart checks that a request to start a
 // publish that finds no room in the behaviour's inbound queue is reported to its caller as
 // a finished publish carrying ErrEventDropped. The caller waits on the monitor for a

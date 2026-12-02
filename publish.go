@@ -976,11 +976,14 @@ type PublishWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	finished   chan CtxEvent[*EventPublishFinished[K, N]]
 }
 
-// NewPublishWaiter returns a [PublishWaiter] whose progress channel buffers n events.
+// NewPublishWaiter returns a [PublishWaiter] with a progress channel of n events, or a nil one
+// when n is zero.
 func NewPublishWaiter[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](n int) *PublishWaiter[K, N, M] {
 	w := &PublishWaiter[K, N, M]{
-		progressed: make(chan CtxEvent[*EventQueryProgressed[K, N, M]], n),
-		finished:   make(chan CtxEvent[*EventPublishFinished[K, N]], 1),
+		finished: make(chan CtxEvent[*EventPublishFinished[K, N]], 1),
+	}
+	if n > 0 {
+		w.progressed = make(chan CtxEvent[*EventQueryProgressed[K, N, M]], n)
 	}
 	return w
 }

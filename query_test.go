@@ -762,7 +762,7 @@ func TestQueryNotifierOrder(t *testing.T) {
 }
 
 // TestQueryNotifierFinish checks that finishing delivers the backlog that fits, closes the
-// progress channel, sends the terminal event and refuses later progress events.
+// progress channel, sends the terminal event and discards later progress events.
 func TestQueryNotifierFinish(t *testing.T) {
 	waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](2)
 	n := &queryNotifier[tiny.Key, tiny.Node, tiny.Message, *EventQueryFinished[tiny.Key, tiny.Node]]{monitor: waiter}
@@ -891,7 +891,7 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 		require.True(t, paused)
 		require.LessOrEqual(t, pending, 1+cfg.Query.RequestConcurrency)
 
-		// the paused query sends nothing more while the caller is blocked
+		// the paused query does not send requests while the caller is blocked
 		blocked := rtr.count()
 		time.Sleep(5 * time.Second)
 		synctest.Wait()

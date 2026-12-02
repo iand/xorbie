@@ -485,7 +485,7 @@ func TestPoolReportsNextDue(t *testing.T) {
 	require.Equal(t, epoch.Add(30*time.Second).Add(cfg.RequestTimeout), state.(*StatePoolWaitingAtCapacity).NextDue)
 }
 
-// TestPoolPause checks that a paused query sends no further requests until it is resumed, while
+// TestPoolPause checks that a paused query does not send new requests until it is resumed, while
 // still processing responses, finishing, timing out and stopping as a running query does.
 func TestPoolPause(t *testing.T) {
 	target := tiny.Key(0b00000001)
@@ -578,7 +578,7 @@ func TestPoolPause(t *testing.T) {
 	t.Run("finishes when walk completes", func(t *testing.T) {
 		p, _ := newPausedPool(t)
 
-		// a answers with nothing new, leaving nothing more to contact
+		// a answers without closer nodes, so the query has nothing left to contact
 		state := p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
 			ActivityID: activityID,
 			NodeID:     a,
