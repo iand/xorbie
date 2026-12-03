@@ -975,65 +975,74 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 	})
 }
 
-// TestQueryClosestCancelledIsNotTracked checks that a lookup stopped by its QueryFunc after one
-// response does not add its partial result to the network size estimate, while a lookup that
-// converges does.
-func TestQueryClosestCancelledIsNotTracked(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx := kadtest.CtxBubble(t)
+// TestQueryBehaviourCancelledIsNotTracked checks that a query stopped after one response does not
+// add its partial result to the network size estimate, while a query that converges does.
+func TestQueryBehaviourCancelledIsNotTracked(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
 
-		_, nodes, err := linearTopology(30)
-		require.NoError(t, err)
+	_, nodes, err := linearTopology(30)
+	require.NoError(t, err)
 
-		for _, n := range nodes[1:] {
-			nodes[0].RoutingTable.AddNode(n.NodeID)
-			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
-		}
+	for _, n := range nodes[1:] {
+		nodes[0].RoutingTable.AddNode(n.NodeID)
+	}
 
-		// explores also feed the estimator, so they are disabled to leave only the lookups
-		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
-		cfg.Routing.EnableExplore = false
-		cfg.Query.RequestConcurrency = 1
+	nse, err := netsize.New[tiny.Key, tiny.Node](nil)
+	require.NoError(t, err)
 
-		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, c.Close()) })
+	cfg := DefaultQueryConfig[tiny.Key, tiny.Node]()
+	cfg.NetworkSize = nse
 
-		// LinearTopology gives node i the key bits.Reverse8(i), so a target built from a count of
-		// at least len(nodes) is not the key of any node. A target that is a node's key puts the
-		// closest node at distance zero in every lookup, and the estimator excludes a rank whose
-		// observations have zero variance.
-		freeKey := func(i int) tiny.Key { return tiny.Key(bits.Reverse8(uint8(len(nodes) + i))) }
+	b, err := NewQueryBehaviour[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, cfg)
+	require.NoError(t, err)
 
-		for i := range 5 {
-			_, _, err := c.QueryClosest(ctx, freeKey(i), nil, 5)
-			require.NoError(t, err)
-		}
+	// LinearTopology gives node i the key bits.Reverse8(i), so a target built from a count of
+	// at least len(nodes) is not the key of any node. A target that is a node's key puts the
+	// closest node at distance zero in every lookup, and the estimator excludes a rank whose
+	// observations have zero variance.
+	freeKey := func(i int) tiny.Key { return tiny.Key(bits.Reverse8(uint8(len(nodes) + i))) }
 
-		before, err := c.NetworkSize()
-		require.NoError(t, err)
+	for i := range 5 {
+		runFindCloserQuery(t, ctx, b, nodes, coordt.ActivityID(fmt.Sprintf("converged-%d", i)), freeKey(i))
+	}
 
-		stopAfterFirst := func(context.Context, tiny.Node, tiny.Message, coordt.QueryStats) error {
-			return coordt.ErrSkipRemaining
-		}
-		_, _, err = c.QueryClosest(ctx, freeKey(10), stopAfterFirst, 5)
-		require.NoError(t, err)
+	before, err := nse.Estimate(time.Now())
+	require.NoError(t, err)
 
-		// QueryClosest returns before the behaviour has handled the stop, so the event loop is
-		// left to settle before the estimate is read
-		synctest.Wait()
-
-		after, err := c.NetworkSize()
-		require.NoError(t, err)
-		require.Equal(t, before.Samples, after.Samples, "a cancelled lookup should not be tracked")
-
-		_, _, err = c.QueryClosest(ctx, freeKey(11), nil, 5)
-		require.NoError(t, err)
-
-		converged, err := c.NetworkSize()
-		require.NoError(t, err)
-		require.Greater(t, converged.Samples, after.Samples, "a converged lookup should be tracked")
+	// start a query, answer its first request, then stop it before any other response arrives
+	const stoppedID = coordt.ActivityID("stopped")
+	target := freeKey(10)
+	b.Notify(ctx, &EventStartFindCloserQuery[tiny.Key, tiny.Node, tiny.Message]{
+		ActivityID:        stoppedID,
+		Target:            target,
+		KnownClosestNodes: nodes[0].RoutingTable.NearestNodes(target, 5),
+		NumResults:        10,
 	})
+
+	var first *EventOutboundGetCloserNodes[tiny.Key, tiny.Node]
+	for first == nil {
+		bev, ok := b.Perform(ctx)
+		require.True(t, ok, "query made no request")
+		first, _ = bev.(*EventOutboundGetCloserNodes[tiny.Key, tiny.Node])
+	}
+
+	b.Notify(ctx, &EventGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+		ActivityID: stoppedID,
+		To:         first.To,
+		Target:     target,
+	})
+	b.Notify(ctx, &EventStopQuery{ActivityID: stoppedID})
+	PerformWhileReady(t, ctx, b)
+
+	after, err := nse.Estimate(time.Now())
+	require.NoError(t, err)
+	require.Equal(t, before.Samples, after.Samples, "a cancelled query should not be tracked")
+
+	runFindCloserQuery(t, ctx, b, nodes, "converged-last", freeKey(11))
+
+	converged, err := nse.Estimate(time.Now())
+	require.NoError(t, err)
+	require.Greater(t, converged.Samples, after.Samples, "a converged query should be tracked")
 }
 
 // TestQueryBehaviourFailedStartFinishesWaiter checks that a query that cannot start because its
