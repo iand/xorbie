@@ -333,6 +333,27 @@ func TestPublishBehaviourRegionDisabledWithoutKeystore(t *testing.T) {
 	require.False(t, b.havePending, "no region should be held")
 }
 
+// TestPublishBehaviourPanicsOnUnexpectedEvent checks that an inbound event of a type the publish
+// behaviour does not handle causes a panic instead of reaching the pool as a nil event.
+func TestPublishBehaviourPanicsOnUnexpectedEvent(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	nodes := testPeers(t, 1)
+	self := nodes[0].NodeID
+
+	pool, err := publish.NewPool[tiny.Key, tiny.Node, tiny.Message](self, nil)
+	require.NoError(t, err)
+
+	b, err := NewPublishBehaviour(pool, self, nil, nil)
+	require.NoError(t, err)
+
+	b.Notify(ctx, &EventRoutingPoll{})
+
+	require.PanicsWithValue(t, "unexpected dht event: *xorbie.EventRoutingPoll", func() {
+		b.Perform(ctx)
+	})
+}
+
 // idlePublishSurvey returns a survey state machine that is always idle.
 func idlePublishSurvey() *RecordingSM[publish.SurveyEvent, publish.SurveyState] {
 	return NewRecordingSM[publish.SurveyEvent, publish.SurveyState](&publish.StateSurveyIdle{})

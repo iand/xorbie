@@ -585,7 +585,6 @@ func (r *RoutingBehaviour[K, N]) Perform(ctx context.Context) (out BehaviourEven
 
 	defer func() { r.updateReadyStatus(performed) }()
 
-	// drain queued events first.
 	// drain queued outbound events before starting new work.
 	ev, ok := r.nextPendingOutbound()
 	if ok {
@@ -830,7 +829,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		}
 		return r.advanceProbe(ctx, now, cmdProbe)
 	case *EventNotifyNonConnectivity[K, N]:
-		span.SetAttributes(attribute.String("event", "EventNotifyConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
+		span.SetAttributes(attribute.String("event", "EventNotifyNonConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
 
 		// tell the probe state machine to remove the node from the routing table and probe list
 		cmdProbe := &routing.EventProbeRemove[K, N]{
@@ -847,7 +846,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 	return nil, false
 }
 
-// pollChildren must only be called while r.pendingMu is locked
+// pollChildren must only be called while performMu is held.
 func (r *RoutingBehaviour[K, N]) pollChildren(ctx context.Context) {
 	// every state machine advanced for this poll sees the same instant
 	now := time.Now()
@@ -1019,7 +1018,7 @@ func (r *RoutingBehaviour[K, N]) advanceProbe(ctx context.Context, now time.Time
 		// nothing to do except wait for message response or timeout
 		r.probeDue = st.NextDue
 	default:
-		panic(fmt.Sprintf("unexpected include state: %T", st))
+		panic(fmt.Sprintf("unexpected probe state: %T", st))
 	}
 
 	return nil, false

@@ -719,6 +719,9 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 		cmd = &publish.EventPoolStopPublish{
 			ActivityID: ev.ActivityID,
 		}
+
+	default:
+		panic(fmt.Sprintf("unexpected dht event: %T", ev))
 	}
 
 	// attempt to advance the publish pool
@@ -799,6 +802,8 @@ func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Ti
 			})
 			delete(b.notifiers, st.ActivityID)
 		}
+	default:
+		panic(fmt.Sprintf("unexpected pool state: %T", st))
 	}
 
 	return nil, false

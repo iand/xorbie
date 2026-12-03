@@ -495,7 +495,7 @@ func (c *Coordinator[K, N, M]) GetClosestNodes(ctx context.Context, k K, n int) 
 // and there are no closer nodes remaining to be contacted. [CoordinatorConfig.ReplicationFactor] is used if
 // this value is less than 1.
 func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.Query")
+	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.QueryClosest")
 	defer span.End()
 	activityID := c.newActivityID()
 	c.cfg.Logger.Debug("starting query for closest nodes", logAttrActivityID(activityID), logAttrKey(target))
