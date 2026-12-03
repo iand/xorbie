@@ -22,7 +22,7 @@ import (
 // available for it, either for the node it was addressed to or across all nodes.
 var ErrRequestDropped = errors.New("request dropped")
 
-// NetworkConfig configures a [NetworkBehaviour].
+// NetworkConfig configures a [NetworkDispatcher].
 type NetworkConfig struct {
 	// Logger is a structured logger that will be used when logging.
 	Logger *slog.Logger
@@ -105,9 +105,9 @@ func DefaultNetworkConfig() *NetworkConfig {
 	}
 }
 
-// NetworkBehaviour sends requests to other nodes through a node handler per node.
-type NetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	// cfg is a copy of the optional configuration supplied to the behaviour
+// NetworkDispatcher hands each outbound request to a node handler for the node it is addressed to.
+type NetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
+	// cfg is a copy of the optional configuration supplied to the dispatcher
 	cfg NetworkConfig
 
 	// rtr is the message router used to send messages
@@ -129,31 +129,26 @@ type NetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] str
 	// gaugeRequestsInFlight tracks the number of requests accepted but not yet completed.
 	gaugeRequestsInFlight metric.Int64ObservableGauge
 
-	// gaugeNodeHandlers tracks the number of node handlers the behaviour is holding.
+	// gaugeNodeHandlers tracks the number of node handlers the dispatcher is holding.
 	gaugeNodeHandlers metric.Int64ObservableGauge
-
-	pendingMu sync.Mutex
-	pending   []BehaviourEvent
-	ready     chan struct{}
 
 	logger *slog.Logger
 	tracer trace.Tracer
 }
 
-// NewNetworkBehaviour returns a new [NetworkBehaviour] that sends requests through rtr.
-func NewNetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](rtr coordt.Router[K, N, M], cfg *NetworkConfig) (*NetworkBehaviour[K, N, M], error) {
+// NewNetworkDispatcher returns a new [NetworkDispatcher] that sends requests through rtr.
+func NewNetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](rtr coordt.Router[K, N, M], cfg *NetworkConfig) (*NetworkDispatcher[K, N, M], error) {
 	if cfg == nil {
 		cfg = DefaultNetworkConfig()
 	} else if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
-	b := &NetworkBehaviour[K, N, M]{
+	b := &NetworkDispatcher[K, N, M]{
 		cfg:          *cfg,
 		rtr:          rtr,
 		nodeHandlers: make(map[string]*NodeHandler[K, N, M]),
 		slots:        newSlots(cfg.Capacity),
-		ready:        make(chan struct{}, 1),
 		logger:       cfg.Logger.With("behaviour", "network"),
 		tracer:       cfg.Tracer,
 	}
@@ -181,7 +176,7 @@ func NewNetworkBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 
 	b.gaugeNodeHandlers, err = cfg.Meter.Int64ObservableGauge(
 		"network_node_handlers",
-		metric.WithDescription("Number of node handlers the network behaviour is holding"),
+		metric.WithDescription("Number of node handlers the network dispatcher is holding"),
 		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
 			o.Observe(int64(b.handlerCount()))
 			return nil
@@ -227,20 +222,21 @@ func (s *slots) held() int {
 	return len(s.tokens)
 }
 
-// handlerCount returns the number of node handlers the behaviour is holding.
-func (b *NetworkBehaviour[K, N, M]) handlerCount() int {
+// handlerCount returns the number of node handlers the dispatcher is holding.
+func (b *NetworkDispatcher[K, N, M]) handlerCount() int {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 
 	return len(b.nodeHandlers)
 }
 
-// Notify hands a request to the node handler for the node it is addressed to. It does not
-// block: a request that finds no available capacity is dropped and reported back to whoever
-// asked for it as an ordinary failure, since blocking here would stop the event loop that
-// is the only thing able to drain the handler.
-func (b *NetworkBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := b.tracer.Start(ctx, "NetworkBehaviour.Notify")
+// Notify hands a request to the node handler for the node it is addressed to. The handler
+// delivers the response straight to the request's Notify target, not through the event loop.
+// Notify does not block: a request that finds no available capacity is dropped and reported
+// back to whoever asked for it as an ordinary failure, since blocking here would stop the
+// event loop that is the only thing able to drain the handler.
+func (b *NetworkDispatcher[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
+	ctx, span := b.tracer.Start(ctx, "NetworkDispatcher.Notify")
 	defer span.End()
 
 	switch ev := ev.(type) {
@@ -273,20 +269,13 @@ func (b *NetworkBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEven
 	default:
 		panic(fmt.Sprintf("unexpected dht event: %T", ev))
 	}
-
-	b.pendingMu.Lock()
-	defer b.pendingMu.Unlock()
-
-	if len(b.pending) > 0 {
-		signalReady(b.ready)
-	}
 }
 
 // notifyHandler gives a request to the node handler for a node, creating the handler if
 // there is not one already, and reports whether the handler accepted it. The handler map
 // lock is held across the hand-over so that a handler cannot be evicted between being
 // chosen and being given the request.
-func (b *NetworkBehaviour[K, N, M]) notifyHandler(ctx context.Context, to N, ev NodeHandlerRequest) bool {
+func (b *NetworkDispatcher[K, N, M]) notifyHandler(ctx context.Context, to N, ev NodeHandlerRequest) bool {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 
@@ -305,7 +294,7 @@ func (b *NetworkBehaviour[K, N, M]) notifyHandler(ctx context.Context, to N, ev 
 // evictIdle removes and closes a node handler that has been idle for its timeout, reporting
 // whether it was removed. It refuses a handler that is no longer the handler for its node,
 // and one that has taken on a request since the timeout expired.
-func (b *NetworkBehaviour[K, N, M]) evictIdle(h *NodeHandler[K, N, M]) bool {
+func (b *NetworkDispatcher[K, N, M]) evictIdle(h *NodeHandler[K, N, M]) bool {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 
@@ -319,37 +308,9 @@ func (b *NetworkBehaviour[K, N, M]) evictIdle(h *NodeHandler[K, N, M]) bool {
 	return true
 }
 
-func (b *NetworkBehaviour[K, N, M]) Ready() <-chan struct{} {
-	return b.ready
-}
-
-func (b *NetworkBehaviour[K, N, M]) Perform(ctx context.Context) (BehaviourEvent, bool) {
-	_, span := b.tracer.Start(ctx, "NetworkBehaviour.Perform")
-	defer span.End()
-	// No inbound work can be done until Perform is complete
-	b.pendingMu.Lock()
-	defer b.pendingMu.Unlock()
-
-	// drain queued events.
-	if len(b.pending) > 0 {
-		var ev BehaviourEvent
-		ev, b.pending = b.pending[0], b.pending[1:]
-
-		if len(b.pending) > 0 {
-			select {
-			case b.ready <- struct{}{}:
-			default:
-			}
-		}
-		return ev, true
-	}
-
-	return nil, false
-}
-
-// Close stops all the node handlers managed by the behaviour and waits for their goroutines to
+// Close stops all the node handlers managed by the dispatcher and waits for their goroutines to
 // exit. It is safe to call Close more than once.
-func (b *NetworkBehaviour[K, N, M]) Close() {
+func (b *NetworkDispatcher[K, N, M]) Close() {
 	b.nodeHandlersMu.Lock()
 	b.closed = true
 	handlers := slices.Collect(maps.Values(b.nodeHandlers))

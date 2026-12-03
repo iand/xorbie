@@ -51,8 +51,8 @@ type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// rtr is the message router used to send messages
 	rtr coordt.Router[K, N, M]
 
-	// networkBehaviour is the behaviour responsible for communicating with the network
-	networkBehaviour *NetworkBehaviour[K, N, M]
+	// networkDispatcher hands outbound requests to the node handler for each node
+	networkDispatcher *NetworkDispatcher[K, N, M]
 
 	// routingBehaviour is the behaviour responsible for maintaining the routing table
 	routingBehaviour Behaviour[BehaviourEvent, BehaviourEvent]
@@ -100,7 +100,7 @@ type CoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] st
 	// seeds itself with. Kademlia calls this k.
 	ReplicationFactor int
 
-	// Network is the configuration used for the [NetworkBehaviour] which sends requests to other nodes.
+	// Network is the configuration used for the [NetworkDispatcher] which sends requests to other nodes.
 	Network NetworkConfig
 
 	// Routing is the configuration used for the [RoutingBehaviour] which maintains the health of the routing table.
@@ -314,9 +314,9 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		return nil, fmt.Errorf("routing behaviour: %w", err)
 	}
 
-	networkBehaviour, err := NewNetworkBehaviour(rtr, &cfg.Network)
+	networkDispatcher, err := NewNetworkDispatcher(rtr, &cfg.Network)
 	if err != nil {
-		return nil, fmt.Errorf("network behaviour: %w", err)
+		return nil, fmt.Errorf("network dispatcher: %w", err)
 	}
 
 	bpCfg := publish.DefaultPoolConfig()
@@ -353,10 +353,10 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		done:   make(chan struct{}),
 		closed: make(chan struct{}),
 
-		networkBehaviour: networkBehaviour,
-		routingBehaviour: routingBehaviour,
-		queryBehaviour:   queryBehaviour,
-		publishBehaviour: publishBehaviour,
+		networkDispatcher: networkDispatcher,
+		routingBehaviour:  routingBehaviour,
+		queryBehaviour:    queryBehaviour,
+		publishBehaviour:  publishBehaviour,
 
 		routingNotifier: nullRoutingNotifier{},
 	}
@@ -374,7 +374,7 @@ func (c *Coordinator[K, N, M]) Close() error {
 
 		// the event loop has exited so no further work can be dispatched to the
 		// node handlers, stop them and release their goroutines
-		c.networkBehaviour.Close()
+		c.networkDispatcher.Close()
 		for _, b := range []Behaviour[BehaviourEvent, BehaviourEvent]{c.routingBehaviour, c.queryBehaviour, c.publishBehaviour} {
 			if s, ok := b.(interface{ stopReadyTimer() }); ok {
 				s.stopReadyTimer()
@@ -412,8 +412,6 @@ func (c *Coordinator[K, N, M]) eventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			// coordinator is closing
 			return
-		case <-c.networkBehaviour.Ready():
-			perform = c.networkBehaviour.Perform
 		case <-c.routingBehaviour.Ready():
 			perform = c.routingBehaviour.Perform
 		case <-c.queryBehaviour.Ready():
@@ -438,7 +436,7 @@ func (c *Coordinator[K, N, M]) dispatchEvent(ctx context.Context, ev BehaviourEv
 
 	switch ev := ev.(type) {
 	case NetworkCommand:
-		c.networkBehaviour.Notify(ctx, ev)
+		c.networkDispatcher.Notify(ctx, ev)
 	case QueryCommand:
 		c.queryBehaviour.Notify(ctx, ev)
 	case PublishCommand:

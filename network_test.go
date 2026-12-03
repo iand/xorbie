@@ -16,11 +16,11 @@ import (
 	"github.com/iand/xorbie/internal/tiny"
 )
 
-// TestNetworkBehaviourDropsRequestsBeyondNodeCapacity checks that requests to a node that
+// TestNetworkDispatcherDropsRequestsBeyondNodeCapacity checks that requests to a node that
 // has used up its capacity are refused and reported back as failures, rather than made to
 // wait for the node, which would stop the event loop that is the only thing able to drain
 // the handler.
-func TestNetworkBehaviourDropsRequestsBeyondNodeCapacity(t *testing.T) {
+func TestNetworkDispatcherDropsRequestsBeyondNodeCapacity(t *testing.T) {
 	ctx := kadtest.CtxShort(t)
 
 	_, nodes, err := linearTopology(2)
@@ -31,7 +31,7 @@ func TestNetworkBehaviourDropsRequestsBeyondNodeCapacity(t *testing.T) {
 
 	// the router never answers, so the first request holds the peer's only slot for the
 	// rest of the test
-	b, err := NewNetworkBehaviour(&silentRouter{}, cfg)
+	b, err := NewNetworkDispatcher(&silentRouter{}, cfg)
 	require.NoError(t, err)
 	t.Cleanup(b.Close)
 
@@ -78,16 +78,16 @@ func (r *promptRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target
 	return nil, nil
 }
 
-// handlerFor returns the node handler the behaviour holds for a peer, or nil if it holds none.
-func (b *NetworkBehaviour[K, N, M]) handlerFor(to N) *NodeHandler[K, N, M] {
+// handlerFor returns the node handler the dispatcher holds for a node, or nil if it holds none.
+func (b *NetworkDispatcher[K, N, M]) handlerFor(to N) *NodeHandler[K, N, M] {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 	return b.nodeHandlers[to.String()]
 }
 
-// TestNetworkBehaviourEvictsIdleNodeHandlers checks that an unused node handler is removed
+// TestNetworkDispatcherEvictsIdleNodeHandlers checks that an unused node handler is removed
 // once it has been idle for the configured timeout, and that its goroutine exits.
-func TestNetworkBehaviourEvictsIdleNodeHandlers(t *testing.T) {
+func TestNetworkDispatcherEvictsIdleNodeHandlers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := kadtest.CtxBubble(t)
 
@@ -96,7 +96,7 @@ func TestNetworkBehaviourEvictsIdleNodeHandlers(t *testing.T) {
 
 		cfg := DefaultNetworkConfig()
 
-		b, err := NewNetworkBehaviour(&promptRouter{}, cfg)
+		b, err := NewNetworkDispatcher(&promptRouter{}, cfg)
 		require.NoError(t, err)
 		t.Cleanup(b.Close)
 
@@ -181,9 +181,9 @@ func (r *slowExitRouter) GetClosestNodes(ctx context.Context, to tiny.Node, targ
 	return nil, r.wait(ctx)
 }
 
-// TestNetworkBehaviourCloseWaitsForHandlers checks that Close ends a request that is part way
+// TestNetworkDispatcherCloseWaitsForHandlers checks that Close ends a request that is part way
 // through being sent and returns only once its node handler has exited.
-func TestNetworkBehaviourCloseWaitsForHandlers(t *testing.T) {
+func TestNetworkDispatcherCloseWaitsForHandlers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := kadtest.CtxBubble(t)
 
@@ -191,7 +191,7 @@ func TestNetworkBehaviourCloseWaitsForHandlers(t *testing.T) {
 		require.NoError(t, err)
 
 		rtr := newSlowExitRouter()
-		b, err := NewNetworkBehaviour(rtr, DefaultNetworkConfig())
+		b, err := NewNetworkDispatcher(rtr, DefaultNetworkConfig())
 		require.NoError(t, err)
 
 		// the request's own context stays live, so only Close can end the send
@@ -209,15 +209,15 @@ func TestNetworkBehaviourCloseWaitsForHandlers(t *testing.T) {
 	})
 }
 
-// TestNetworkBehaviourNotifyAfterClose checks that a request given to a closed behaviour is
+// TestNetworkDispatcherNotifyAfterClose checks that a request given to a closed dispatcher is
 // reported back as dropped and does not start a node handler.
-func TestNetworkBehaviourNotifyAfterClose(t *testing.T) {
+func TestNetworkDispatcherNotifyAfterClose(t *testing.T) {
 	ctx := kadtest.CtxShort(t)
 
 	_, nodes, err := linearTopology(2)
 	require.NoError(t, err)
 
-	b, err := NewNetworkBehaviour(&promptRouter{}, DefaultNetworkConfig())
+	b, err := NewNetworkDispatcher(&promptRouter{}, DefaultNetworkConfig())
 	require.NoError(t, err)
 	b.Close()
 
@@ -238,9 +238,9 @@ func TestNetworkBehaviourNotifyAfterClose(t *testing.T) {
 	require.ErrorIs(t, failures[0].Err, ErrRequestDropped)
 }
 
-// TestNetworkBehaviourKeepsBusyNodeHandlers checks that a node handler with a request still
+// TestNetworkDispatcherKeepsBusyNodeHandlers checks that a node handler with a request still
 // in flight survives its idle timeout, and is evicted only once that request has completed.
-func TestNetworkBehaviourKeepsBusyNodeHandlers(t *testing.T) {
+func TestNetworkDispatcherKeepsBusyNodeHandlers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := kadtest.CtxBubble(t)
 
@@ -250,7 +250,7 @@ func TestNetworkBehaviourKeepsBusyNodeHandlers(t *testing.T) {
 		cfg := DefaultNetworkConfig()
 
 		rtr := &blockingRouter{release: make(chan struct{})}
-		b, err := NewNetworkBehaviour(rtr, cfg)
+		b, err := NewNetworkDispatcher(rtr, cfg)
 		require.NoError(t, err)
 		t.Cleanup(b.Close)
 
@@ -290,7 +290,7 @@ func TestEvictIdleRefusesBusyHandler(t *testing.T) {
 		require.NoError(t, err)
 
 		rtr := &blockingRouter{release: make(chan struct{})}
-		b, err := NewNetworkBehaviour(rtr, DefaultNetworkConfig())
+		b, err := NewNetworkDispatcher(rtr, DefaultNetworkConfig())
 		require.NoError(t, err)
 		t.Cleanup(b.Close)
 
@@ -318,10 +318,10 @@ func TestEvictIdleRefusesBusyHandler(t *testing.T) {
 	})
 }
 
-// TestNetworkBehaviourReportsInFlightRequests checks that the number of requests the
-// behaviour is carrying and the number of node handlers it holds are reported through the
+// TestNetworkDispatcherReportsInFlightRequests checks that the number of requests the
+// dispatcher is carrying and the number of node handlers it holds are reported through the
 // meter it was given.
-func TestNetworkBehaviourReportsInFlightRequests(t *testing.T) {
+func TestNetworkDispatcherReportsInFlightRequests(t *testing.T) {
 	ctx := kadtest.CtxShort(t)
 
 	_, nodes, err := linearTopology(3)
@@ -334,7 +334,7 @@ func TestNetworkBehaviourReportsInFlightRequests(t *testing.T) {
 
 	// the router never answers, so every request stays in flight for the whole test
 	rtr := &blockingRouter{release: make(chan struct{})}
-	b, err := NewNetworkBehaviour(rtr, cfg)
+	b, err := NewNetworkDispatcher(rtr, cfg)
 	require.NoError(t, err)
 	t.Cleanup(b.Close)
 

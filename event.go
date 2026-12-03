@@ -20,7 +20,7 @@ type RoutingCommand interface {
 	routingCommand()
 }
 
-// NetworkCommand is a type of [BehaviourEvent] that instructs a [NetworkBehaviour] to perform an action.
+// NetworkCommand is a type of [BehaviourEvent] that instructs a [NetworkDispatcher] to perform an action.
 type NetworkCommand interface {
 	BehaviourEvent
 	networkCommand()
@@ -72,7 +72,7 @@ type EventStartBootstrap[K kad.Key[K], N kad.NodeID[K]] struct {
 func (*EventStartBootstrap[K, N]) behaviourEvent() {}
 func (*EventStartBootstrap[K, N]) routingCommand() {}
 
-// EventOutboundGetCloserNodes instructs the [NetworkBehaviour] to ask a node for the nodes closest to a target key.
+// EventOutboundGetCloserNodes instructs the [NetworkDispatcher] to ask a node for the nodes closest to a target key.
 type EventOutboundGetCloserNodes[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID
 	To         N
@@ -85,7 +85,7 @@ func (*EventOutboundGetCloserNodes[K, N]) behaviourEvent()     {}
 func (*EventOutboundGetCloserNodes[K, N]) nodeHandlerRequest() {}
 func (*EventOutboundGetCloserNodes[K, N]) networkCommand()     {}
 
-// EventOutboundSendMessage instructs the [NetworkBehaviour] to send a message to a node.
+// EventOutboundSendMessage instructs the [NetworkDispatcher] to send a message to a node.
 type EventOutboundSendMessage[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	ActivityID coordt.ActivityID
 	To         N
