@@ -167,6 +167,10 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// later advance.
 	finished bool
 
+	// cancelled indicates that the query finished because of [EventQueryCancel] rather than by
+	// converging or running out of nodes to contact.
+	cancelled bool
+
 	// timedOut indicates that the query stopped because it passed its own deadline while still
 	// running, so every later advance reports the same [StateQueryTimeout].
 	timedOut bool
@@ -296,23 +300,14 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 				Stats:      q.stats,
 			}
 		}
-		return &StateQueryFinished[K, N]{
-			ActivityID:   q.id,
-			Stats:        q.stats,
-			Target:       q.target,
-			ClosestNodes: q.targetNodes,
-		}
+		return q.finishedState()
 	}
 
 	switch tev := ev.(type) {
 	case *EventQueryCancel:
 		q.markFinished(ctx, now)
-		return &StateQueryFinished[K, N]{
-			ActivityID:   q.id,
-			Stats:        q.stats,
-			Target:       q.target,
-			ClosestNodes: q.targetNodes,
-		}
+		q.cancelled = true
+		return q.finishedState()
 	case *EventQueryNodeResponse[K, N]:
 		q.onNodeResponse(ctx, tev.NodeID, tev.CloserNodes)
 	case *EventQueryNodeFailure[K, N]:
@@ -388,12 +383,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 			// If it has contacted at least NumResults nodes successfully then the iteration is done.
 			if !progressing && successes >= q.cfg.NumResults {
 				q.markFinished(ctx, now)
-				returnState = &StateQueryFinished[K, N]{
-					ActivityID:   q.id,
-					Stats:        q.stats,
-					Target:       q.target,
-					ClosestNodes: q.targetNodes,
-				}
+				returnState = q.finishedState()
 				return true
 			}
 
@@ -404,12 +394,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 				// resolved, so the region is exhausted, or empty if none was found within
 				// the walk-in bound. Report the region's members.
 				q.markFinished(ctx, now)
-				returnState = &StateQueryFinished[K, N]{
-					ActivityID:   q.id,
-					Stats:        q.stats,
-					Target:       q.target,
-					ClosestNodes: q.targetNodes,
-				}
+				returnState = q.finishedState()
 				return true
 			}
 			if !atCapacity() {
@@ -484,11 +469,16 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	// The iterator is finished because all available nodes have been contacted
 	// and the iterator is not waiting for any more results.
 	q.markFinished(ctx, now)
+	return q.finishedState()
+}
+
+func (q *Query[K, N, M]) finishedState() *StateQueryFinished[K, N] {
 	return &StateQueryFinished[K, N]{
 		ActivityID:   q.id,
 		Stats:        q.stats,
 		Target:       q.target,
 		ClosestNodes: q.targetNodes,
+		Cancelled:    q.cancelled,
 	}
 }
 
@@ -629,6 +619,10 @@ type StateQueryFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 	Stats        QueryStats
 	Target       K   // the key the query was looking for the closest nodes to
 	ClosestNodes []N // the nodes the query settled on: the closest to the target, or a coverage query's region members
+
+	// Cancelled reports whether the query was cancelled by [EventQueryCancel] before it converged,
+	// in which case ClosestNodes holds only the nodes that had answered by then.
+	Cancelled bool
 }
 
 // StateQueryTimeout indicates that the [Query] stopped because it passed its own deadline while

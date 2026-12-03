@@ -517,7 +517,7 @@ func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time
 		// nothing to do except wait for message response or timeout
 		p.nextDue = st.NextDue
 	case *query.StatePoolQueryFinished[K, N]:
-		if p.cfg.NetworkSize != nil && len(st.ClosestNodes) > 0 {
+		if p.cfg.NetworkSize != nil && !st.Cancelled && len(st.ClosestNodes) > 0 {
 			if err := p.cfg.NetworkSize.Track(now, st.Target, st.ClosestNodes); err != nil {
 				p.cfg.Logger.Warn("track query result", logAttrActivityID(st.ActivityID), logAttrError(err))
 			}

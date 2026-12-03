@@ -93,6 +93,7 @@ func TestCoverageEnumeratesRegion(t *testing.T) {
 
 	got := nodeKeys(st.ClosestNodes)
 	require.Equal(t, map[string]bool{n1.String(): true, n2.String(): true, n3.String(): true}, got)
+	require.False(t, st.Cancelled, "a coverage query that reached the region boundary is not cancelled")
 }
 
 // TestCoverageDoesNotCapAtNumResults checks that a region holding more nodes than

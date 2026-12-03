@@ -204,6 +204,49 @@ func TestPoolNodeResponse(t *testing.T) {
 	require.Equal(t, activityID, stf.ActivityID)
 	require.Equal(t, 1, stf.Stats.Requests)
 	require.Equal(t, 1, stf.Stats.Success)
+	require.False(t, stf.Cancelled)
+}
+
+// TestPoolStopQueryReportsCancelled checks that a query stopped through the pool finishes with
+// Cancelled set and carries the nodes that had answered before it was stopped.
+func TestPoolStopQueryReportsCancelled(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	self := tiny.NewNode(0)
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](self, DefaultPoolConfig())
+	require.NoError(t, err)
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	b := tiny.NewNode(0b00001000) // 8
+
+	activityID := coordt.ActivityID("test")
+
+	// the query contacts a first, as the closer of its two seeds
+	state := p.Advance(ctx, now, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+		ActivityID: activityID,
+		Target:     target,
+		Seed:       []tiny.Node{a, b},
+		NumResults: 2,
+	})
+	require.IsType(t, &StatePoolFindCloser[tiny.Key, tiny.Node]{}, state)
+	require.Equal(t, a, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+
+	// a answers, so the query still needs b before it has converged
+	state = p.Advance(ctx, now, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+		ActivityID: activityID,
+		NodeID:     a,
+	})
+	require.IsType(t, &StatePoolFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// stopping the query reports a cancelled finish with the partial result
+	state = p.Advance(ctx, now, &EventPoolStopQuery{ActivityID: activityID})
+	require.IsType(t, &StatePoolQueryFinished[tiny.Key, tiny.Node]{}, state)
+
+	stf := state.(*StatePoolQueryFinished[tiny.Key, tiny.Node])
+	require.True(t, stf.Cancelled)
+	require.Equal(t, []tiny.Node{a}, stf.ClosestNodes)
 }
 
 func TestPoolPrefersRunningQueriesOverNewOnes(t *testing.T) {

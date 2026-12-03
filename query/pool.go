@@ -250,6 +250,7 @@ func (p *Pool[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qry *Qu
 			Stats:        st.Stats,
 			Target:       st.Target,
 			ClosestNodes: st.ClosestNodes,
+			Cancelled:    st.Cancelled,
 		}, true
 	case *StateQueryTimeout:
 		p.removeQuery(qry.id)
@@ -419,6 +420,10 @@ type StatePoolQueryFinished[K kad.Key[K], N kad.NodeID[K]] struct {
 	Stats        QueryStats
 	Target       K // the key the query was looking for the closest nodes to
 	ClosestNodes []N
+
+	// Cancelled reports whether the query was cancelled by [EventPoolStopQuery] before it
+	// converged, in which case ClosestNodes holds only the nodes that had answered by then.
+	Cancelled bool
 }
 
 // StatePoolQueryTimeout indicates that a query has timed out.

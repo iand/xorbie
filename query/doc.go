@@ -46,8 +46,9 @@ in-flight requests as failed.
 
 A finished query is sticky. Once it has settled on its result, every later
 Advance returns the same [StateQueryFinished] carrying the same nodes. A query
-that stops on its deadline is sticky in the same way, returning the same
-[StateQueryTimeout].
+finished by [EventQueryCancel] reports Cancelled in that state, and its nodes
+are only those that had answered before the cancel. A query that stops on its
+deadline is sticky in the same way, returning the same [StateQueryTimeout].
 
 # Pool
 

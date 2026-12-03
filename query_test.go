@@ -3,6 +3,7 @@ package xorbie
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -971,6 +972,67 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, closest, numResults)
 		require.Equal(t, numResults, stats.Success)
+	})
+}
+
+// TestQueryClosestCancelledIsNotTracked checks that a lookup stopped by its QueryFunc after one
+// response does not add its partial result to the network size estimate, while a lookup that
+// converges does.
+func TestQueryClosestCancelledIsNotTracked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(30)
+		require.NoError(t, err)
+
+		for _, n := range nodes[1:] {
+			nodes[0].RoutingTable.AddNode(n.NodeID)
+			nodes[0].Router.AddToPeerStore(ctx, n.NodeID)
+		}
+
+		// explores also feed the estimator, so they are disabled to leave only the lookups
+		cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		cfg.Routing.EnableExplore = false
+		cfg.Query.RequestConcurrency = 1
+
+		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		// LinearTopology gives node i the key bits.Reverse8(i), so a target built from a count of
+		// at least len(nodes) is not the key of any node. A target that is a node's key puts the
+		// closest node at distance zero in every lookup, and the estimator excludes a rank whose
+		// observations have zero variance.
+		freeKey := func(i int) tiny.Key { return tiny.Key(bits.Reverse8(uint8(len(nodes) + i))) }
+
+		for i := range 5 {
+			_, _, err := c.QueryClosest(ctx, freeKey(i), nil, 5)
+			require.NoError(t, err)
+		}
+
+		before, err := c.NetworkSize()
+		require.NoError(t, err)
+
+		stopAfterFirst := func(context.Context, tiny.Node, tiny.Message, coordt.QueryStats) error {
+			return coordt.ErrSkipRemaining
+		}
+		_, _, err = c.QueryClosest(ctx, freeKey(10), stopAfterFirst, 5)
+		require.NoError(t, err)
+
+		// QueryClosest returns before the behaviour has handled the stop, so the event loop is
+		// left to settle before the estimate is read
+		synctest.Wait()
+
+		after, err := c.NetworkSize()
+		require.NoError(t, err)
+		require.Equal(t, before.Samples, after.Samples, "a cancelled lookup should not be tracked")
+
+		_, _, err = c.QueryClosest(ctx, freeKey(11), nil, 5)
+		require.NoError(t, err)
+
+		converged, err := c.NetworkSize()
+		require.NoError(t, err)
+		require.Greater(t, converged.Samples, after.Samples, "a converged lookup should be tracked")
 	})
 }
 

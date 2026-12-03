@@ -1682,3 +1682,120 @@ func queryStats(t *testing.T, state QueryState) QueryStats {
 		return QueryStats{}
 	}
 }
+
+// TestQueryFinishedReportsCancelled checks that a finished query reports Cancelled only when it
+// finished because of EventQueryCancel, and that the flag is sticky in the same way finishing is.
+func TestQueryFinishedReportsCancelled(t *testing.T) {
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	b := tiny.NewNode(0b00001000) // 8
+
+	const timeout = 3 * time.Minute
+
+	type step struct {
+		at time.Duration // offset from epoch at which the event is applied
+		ev QueryEvent
+	}
+
+	poll := func(at time.Duration) step { return step{at: at, ev: &EventQueryPoll{}} }
+	cancel := func(at time.Duration) step { return step{at: at, ev: &EventQueryCancel{}} }
+	respond := func(n tiny.Node) step {
+		return step{ev: &EventQueryNodeResponse[tiny.Key, tiny.Node]{NodeID: n}}
+	}
+
+	testCases := []struct {
+		name          string
+		numResults    int
+		steps         []step
+		wantTimeout   bool
+		wantCancelled bool
+		wantClosest   []tiny.Node
+	}{
+		{
+			name:          "cancel before any response",
+			numResults:    2,
+			steps:         []step{poll(0), cancel(0)},
+			wantCancelled: true,
+			wantClosest:   []tiny.Node{},
+		},
+		{
+			name:          "cancel after one response",
+			numResults:    2,
+			steps:         []step{poll(0), respond(a), cancel(0)},
+			wantCancelled: true,
+			wantClosest:   []tiny.Node{a},
+		},
+		{
+			name:          "cancelled is sticky",
+			numResults:    2,
+			steps:         []step{poll(0), respond(a), cancel(0), respond(b)},
+			wantCancelled: true,
+			wantClosest:   []tiny.Node{a},
+		},
+		{
+			name:          "converged",
+			numResults:    2,
+			steps:         []step{poll(0), respond(a), respond(b)},
+			wantCancelled: false,
+			wantClosest:   []tiny.Node{a, b},
+		},
+		{
+			name:          "converged is sticky",
+			numResults:    2,
+			steps:         []step{poll(0), respond(a), respond(b), poll(0)},
+			wantCancelled: false,
+			wantClosest:   []tiny.Node{a, b},
+		},
+		{
+			name:          "cancel after converged",
+			numResults:    2,
+			steps:         []step{poll(0), respond(a), respond(b), cancel(0)},
+			wantCancelled: false,
+			wantClosest:   []tiny.Node{a, b},
+		},
+		{
+			name:          "ran out of nodes",
+			numResults:    3,
+			steps:         []step{poll(0), respond(a), respond(b)},
+			wantCancelled: false,
+			wantClosest:   []tiny.Node{a, b},
+		},
+		{
+			name:        "cancel after timeout",
+			numResults:  2,
+			steps:       []step{poll(0), poll(timeout + time.Second), cancel(timeout + time.Second)},
+			wantTimeout: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			cfg := DefaultQueryConfig()
+			cfg.Concurrency = 1
+			cfg.NumResults = tc.numResults
+			cfg.Timeout = timeout
+			cfg.RequestTimeout = time.Hour
+
+			iter := NewClosestNodesIter[tiny.Key, tiny.Node](target)
+			qry, err := NewFindCloserQuery[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), coordt.ActivityID("test"), target, iter, []tiny.Node{a, b}, cfg)
+			require.NoError(t, err)
+
+			var state QueryState
+			for _, s := range tc.steps {
+				state = qry.Advance(ctx, epoch.Add(s.at), s.ev)
+			}
+
+			if tc.wantTimeout {
+				require.IsType(t, &StateQueryTimeout{}, state)
+				return
+			}
+
+			require.IsType(t, &StateQueryFinished[tiny.Key, tiny.Node]{}, state)
+			st := state.(*StateQueryFinished[tiny.Key, tiny.Node])
+			require.Equal(t, tc.wantCancelled, st.Cancelled)
+			require.Equal(t, tc.wantClosest, st.ClosestNodes)
+		})
+	}
+}
