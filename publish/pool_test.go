@@ -247,36 +247,64 @@ func TestPoolCarriesDeadline(t *testing.T) {
 }
 
 // TestPoolStopsNamedPublish checks that the pool delivers a stop to the publish the event
-// names and drops it once it reports that it failed.
+// names and drops it once it reports that it was stopped.
 func TestPoolStopsNamedPublish(t *testing.T) {
-	ctx := context.Background()
-	cfg := DefaultPoolConfig()
-
-	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
-	require.NoError(t, err)
-
 	msg := tiny.Message{Content: "store this"}
 	activityID := coordt.ActivityID("test")
+	target := tiny.Key(0b00000001)
+	node := tiny.NewNode(0b00000100)
 
-	state := p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{
-		ActivityID: activityID,
-		Target:     tiny.Key(0b00000001),
-		Message:    msg,
-		Nodes:      []tiny.Node{tiny.NewNode(0b00000100)},
-		Quorum:     1,
-	})
-	require.IsType(t, &StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+	testCases := []struct {
+		name      string
+		start     PoolEvent
+		wantStart any // the state the start event returns
+	}{
+		{
+			name: "static",
+			start: &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{
+				ActivityID: activityID,
+				Target:     target,
+				Message:    msg,
+				Nodes:      []tiny.Node{node},
+				Quorum:     1,
+			},
+			wantStart: &StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{},
+		},
+		{
+			name: "follow up",
+			start: &EventPoolStartFollowUp[tiny.Key, tiny.Node, tiny.Message]{
+				ActivityID: activityID,
+				Target:     target,
+				Message:    msg,
+				Seed:       []tiny.Node{node},
+			},
+			wantStart: &StatePoolFindCloser[tiny.Key, tiny.Node]{},
+		},
+	}
 
-	state = p.Advance(ctx, epoch, &EventPoolStopPublish{ActivityID: activityID})
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
 
-	st, ok := state.(*StatePoolPublishFailure)
-	require.True(t, ok, "state is %T", state)
-	require.Equal(t, activityID, st.ActivityID)
+			p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), DefaultPoolConfig())
+			require.NoError(t, err)
 
-	require.Nil(t, p.pubIndex[activityID]) // should have been removed
+			state := p.Advance(ctx, epoch, tc.start)
+			require.IsType(t, tc.wantStart, state)
 
-	state = p.Advance(ctx, epoch, &EventPoolPoll{})
-	require.IsType(t, &StatePoolIdle{}, state)
+			state = p.Advance(ctx, epoch, &EventPoolStopPublish{ActivityID: activityID})
+
+			st, ok := state.(*StatePoolPublishFailure)
+			require.True(t, ok, "state is %T", state)
+			require.Equal(t, activityID, st.ActivityID)
+			require.ErrorIs(t, st.Error, ErrPublishStopped)
+
+			require.Nil(t, p.pubIndex[activityID]) // should have been removed
+
+			state = p.Advance(ctx, epoch, &EventPoolPoll{})
+			require.IsType(t, &StatePoolIdle{}, state)
+		})
+	}
 }
 
 // TestPoolHoldsPublishesAtConcurrency checks that a publish started while the pool is at its

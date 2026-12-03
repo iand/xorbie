@@ -36,7 +36,7 @@ import (
 // contacted to find the closest ones are not reported.
 //
 // The [EventPublishStop] event abandons the operation, cancelling the query if it is still
-// running and recording every node not yet contacted or not yet heard from as having failed.
+// running, and emits [StatePublishFailure] carrying [ErrPublishStopped].
 //
 // This is the algorithm used by the original go-libp2p-kad-dht v1 code base.
 type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
@@ -84,6 +84,9 @@ type FollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 		Node N
 		Err  error
 	}
+
+	// failErr is the error the operation failed with, nil until it fails
+	failErr error
 }
 
 // FollowUpConfig specifies the configuration for a [FollowUp].
@@ -193,6 +196,11 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 		span.End()
 	}()
 
+	// A failed operation is sticky and reports the same failure on every later advance.
+	if f.failErr != nil {
+		return f.failure()
+	}
+
 	switch ev := ev.(type) {
 	case *EventPublishStart[K, N]:
 		f.deadline = now.Add(f.cfg.Timeout)
@@ -245,7 +253,10 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 			Err  error
 		}{Node: ev.NodeID, Err: ev.Error}
 	case *EventPublishStop:
-		f.qry = nil
+		if f.qry != nil {
+			f.advanceQuery(ctx, now, &query.EventQueryCancel{})
+		}
+		return f.fail(ErrPublishStopped)
 	case *EventPublishPoll:
 		if f.qry != nil {
 			if state, term := f.advanceQuery(ctx, now, &query.EventQueryPoll{}); term {
@@ -254,25 +265,6 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 		}
 	default:
 		panic(fmt.Sprintf("unexpected event: %T", ev))
-	}
-
-	_, isStopEvent := ev.(*EventPublishStop)
-	if isStopEvent {
-		for k, n := range f.todo {
-			delete(f.todo, k)
-			f.failed[k] = struct {
-				Node N
-				Err  error
-			}{Node: n, Err: fmt.Errorf("cancelled")}
-		}
-
-		for k, w := range f.waiting {
-			delete(f.waiting, k)
-			f.failed[k] = struct {
-				Node N
-				Err  error
-			}{Node: w.node, Err: fmt.Errorf("cancelled")}
-		}
 	}
 
 	// A store request whose deadline passes counts the node as failed, so a node that never
@@ -305,7 +297,7 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 		return &StatePublishWaiting{ActivityID: f.activityID, NextDue: f.earliestStoreDue()}
 	}
 
-	if isStopEvent || (len(f.todo) == 0 && len(f.closest) != 0) {
+	if len(f.closest) != 0 {
 		return &StatePublishFinished[K, N]{
 			ActivityID: f.activityID,
 			Contacted:  f.closest,
@@ -374,6 +366,19 @@ func (f *FollowUp[K, N, M]) earliestStoreDue() time.Time {
 		due = earlier(due, w.deadline)
 	}
 	return due
+}
+
+// fail records err as the reason the operation failed and returns the failure state.
+func (f *FollowUp[K, N, M]) fail(err error) PublishState {
+	f.failErr = err
+	return f.failure()
+}
+
+func (f *FollowUp[K, N, M]) failure() *StatePublishFailure {
+	return &StatePublishFailure{
+		ActivityID: f.activityID,
+		Error:      f.failErr,
+	}
 }
 
 func (f *FollowUp[K, N, M]) emptyFinished() *StatePublishFinished[K, N] {

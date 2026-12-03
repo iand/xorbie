@@ -257,65 +257,74 @@ func TestFollowUpFinishesWhenQueryTimesOut(t *testing.T) {
 	require.Empty(t, st.Errors)
 }
 
-// TestFollowUpStopDuringQueryFinishes checks that stopping a follow up publish while its
-// query is still running abandons the query and reports the publish as finished.
-func TestFollowUpStopDuringQueryFinishes(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
-	sm := newFollowUpTest(t, nil, tiny.NewNode(4))
-
-	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{
-		Target: tiny.Key(0b00000001),
-	})
-	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
-
-	state = sm.Advance(ctx, now, &EventPublishStop{})
-
-	st, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
-	require.Equal(t, testActivityID, st.ActivityID)
-	require.Empty(t, st.Contacted)
-}
-
-// TestFollowUpStopDuringStoresRecordsOutstandingNodesAsFailed checks that stopping a follow up
-// publish after its query has finished records the nodes it had yet to hear from.
-func TestFollowUpStopDuringStoresRecordsOutstandingNodesAsFailed(t *testing.T) {
-	ctx := context.Background()
-	now := epoch
-
+// TestFollowUpStopFails checks that a stopped follow up publish reports a failure carrying
+// ErrPublishStopped, whatever phase it was in, and keeps reporting it on every later advance.
+func TestFollowUpStopFails(t *testing.T) {
 	target := tiny.Key(0b00000001)
 	a := tiny.NewNode(4)
 	b := tiny.NewNode(5)
 
-	sm := newFollowUpTest(t, nil, a)
+	start := &EventPublishStart[tiny.Key, tiny.Node]{Target: target}
+	respond := func(n tiny.Node, closer ...tiny.Node) PublishEvent {
+		return &EventPublishNodeResponse[tiny.Key, tiny.Node]{NodeID: n, CloserNodes: closer}
+	}
+	stored := func(n tiny.Node) PublishEvent {
+		return &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: n}
+	}
 
-	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{
-		Target: target,
-	})
-	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+	testCases := []struct {
+		name      string
+		before    []PublishEvent // events applied before the stop
+		wantLast  any            // the state type the last event before the stop returns
+		afterStop []PublishEvent // events applied after the stop, each of which must report the failure
+	}{
+		{
+			name:      "before start",
+			afterStop: []PublishEvent{start, &EventPublishPoll{}},
+		},
+		{
+			name:      "during query",
+			before:    []PublishEvent{start},
+			wantLast:  &StatePublishFindCloser[tiny.Key, tiny.Node]{},
+			afterStop: []PublishEvent{&EventPublishPoll{}, respond(a, a)},
+		},
+		{
+			name:      "with stores queued and outstanding",
+			before:    []PublishEvent{start, respond(a, a, b), respond(b, b)},
+			wantLast:  &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{},
+			afterStop: []PublishEvent{&EventPublishPoll{}, stored(a), stored(b)},
+		},
+		{
+			name:      "after finished",
+			before:    []PublishEvent{start, respond(a, a), stored(a)},
+			wantLast:  &StatePublishFinished[tiny.Key, tiny.Node]{},
+			afterStop: []PublishEvent{&EventPublishPoll{}},
+		},
+	}
 
-	// the seed reports one closer node, which the query goes on to contact
-	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
-		NodeID:      a,
-		CloserNodes: []tiny.Node{a, b},
-	})
-	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := epoch
 
-	// that node knows of nobody closer, ending the query and starting the second phase
-	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
-		NodeID:      b,
-		CloserNodes: []tiny.Node{b},
-	})
-	require.IsType(t, &StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+			sm := newFollowUpTest(t, nil, a)
 
-	state = sm.Advance(ctx, now, &EventPublishStop{})
+			var state PublishState
+			for _, ev := range tc.before {
+				state = sm.Advance(ctx, now, ev)
+			}
+			if tc.wantLast != nil {
+				require.IsType(t, tc.wantLast, state)
+			}
 
-	st, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
-	require.True(t, ok, "state is %T", state)
-	require.Len(t, st.Errors, 2)
-	for _, n := range []tiny.Node{a, b} {
-		require.EqualError(t, st.Errors[n.String()].Err, "cancelled", "node %s", n)
+			for _, ev := range append([]PublishEvent{&EventPublishStop{}}, tc.afterStop...) {
+				state = sm.Advance(ctx, now, ev)
+				st, ok := state.(*StatePublishFailure)
+				require.True(t, ok, "after %T state is %T", ev, state)
+				require.Equal(t, testActivityID, st.ActivityID)
+				require.ErrorIs(t, st.Error, ErrPublishStopped)
+			}
+		})
 	}
 }
 
