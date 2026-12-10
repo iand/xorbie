@@ -17,16 +17,6 @@ import (
 	"github.com/iand/xorbie/coordt"
 )
 
-type RoutingTableCpl[K kad.Key[K], N kad.NodeID[K]] interface {
-	kad.RoutingTable[K, N]
-
-	// Cpl returns the longest common prefix length the supplied key shares with the table's key.
-	Cpl(kk K) int
-
-	// CplSize returns the number of nodes in the table whose longest common prefix with the table's key is of length cpl.
-	CplSize(cpl int) int
-}
-
 // ProbeActivityID is the id for the activity operated by the probe process.
 const ProbeActivityID = coordt.ActivityID("probe")
 

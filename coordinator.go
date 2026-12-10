@@ -198,6 +198,7 @@ func DefaultCoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K,
 }
 
 // NewCoordinator creates a [Coordinator], starts its event loop and returns it.
+// The routing table rt must be safe for concurrent use, as [routing.RoutingTableCpl] describes.
 func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	self N,
 	rtr coordt.Router[K, N, M],
