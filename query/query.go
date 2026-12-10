@@ -295,10 +295,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	if q.finished {
 		if q.timedOut {
-			return &StateQueryTimeout{
-				ActivityID: q.id,
-				Stats:      q.stats,
-			}
+			return q.timeoutState()
 		}
 		return q.finishedState()
 	}
@@ -309,10 +306,10 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 		q.cancelled = true
 		return q.finishedState()
 	case *EventQueryNodeResponse[K, N]:
-		q.onNodeResponse(ctx, tev.NodeID, tev.CloserNodes)
+		q.onNodeResponse(tev.NodeID, tev.CloserNodes)
 	case *EventQueryNodeFailure[K, N]:
 		span.RecordError(tev.Error)
-		q.onNodeFailure(ctx, tev.NodeID)
+		q.onNodeFailure(tev.NodeID)
 	case *EventQueryPoll:
 		// no event to process
 
@@ -323,10 +320,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	if !q.deadline.IsZero() && now.After(q.deadline) {
 		q.markFinished(ctx, now)
 		q.timedOut = true
-		return &StateQueryTimeout{
-			ActivityID: q.id,
-			Stats:      q.stats,
-		}
+		return q.timeoutState()
 	}
 
 	// count number of successes in the order of the iteration
@@ -482,6 +476,13 @@ func (q *Query[K, N, M]) finishedState() *StateQueryFinished[K, N] {
 	}
 }
 
+func (q *Query[K, N, M]) timeoutState() *StateQueryTimeout {
+	return &StateQueryTimeout{
+		ActivityID: q.id,
+		Stats:      q.stats,
+	}
+}
+
 func (q *Query[K, N, M]) idle() bool {
 	return q.paused && q.inFlight == 0
 }
@@ -532,7 +533,7 @@ func (q *Query[K, N, M]) markFinished(ctx context.Context, now time.Time) {
 }
 
 // onNodeResponse processes the result of a successful response received from a node.
-func (q *Query[K, N, M]) onNodeResponse(ctx context.Context, node N, closer []N) {
+func (q *Query[K, N, M]) onNodeResponse(node N, closer []N) {
 	ni, found := q.iter.Find(node.Key())
 	if !found {
 		// got a rogue message
@@ -580,7 +581,7 @@ func (q *Query[K, N, M]) onNodeResponse(ctx context.Context, node N, closer []N)
 }
 
 // onNodeFailure processes the result of a failed attempt to contact a node.
-func (q *Query[K, N, M]) onNodeFailure(ctx context.Context, node N) {
+func (q *Query[K, N, M]) onNodeFailure(node N) {
 	ni, found := q.iter.Find(node.Key())
 	if !found {
 		// got a rogue message

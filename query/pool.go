@@ -127,11 +127,12 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 
 	switch tev := ev.(type) {
 	case *EventPoolAddFindCloserQuery[K, N]:
-		if err := p.addFindCloserQuery(ctx, tev.ActivityID, tev.Target, tev.Seed, tev.NumResults); err != nil {
+		var noMessage M
+		if err := p.addQuery(tev.ActivityID, tev.Target, noMessage, true, tev.Seed, tev.NumResults); err != nil {
 			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
 		}
 	case *EventPoolAddQuery[K, N, M]:
-		if err := p.addQuery(ctx, tev.ActivityID, tev.Target, tev.Message, tev.Seed, tev.NumResults); err != nil {
+		if err := p.addQuery(tev.ActivityID, tev.Target, tev.Message, false, tev.Seed, tev.NumResults); err != nil {
 			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
 		}
 	case *EventPoolStopQuery:
@@ -314,9 +315,10 @@ func (p *Pool[K, N, M]) Stats(activityID coordt.ActivityID) (QueryStats, bool) {
 	return qry.stats, true
 }
 
-// addQuery adds a query to the pool, returning the new query id
+// addQuery adds a query to the pool. A find closer query asks each node for nodes closer to
+// target and ignores msg; any other query sends msg to each node.
 // TODO: remove target argument and use msg.Target
-func (p *Pool[K, N, M]) addQuery(ctx context.Context, activityID coordt.ActivityID, target K, msg M, knownClosestNodes []N, numResults int) error {
+func (p *Pool[K, N, M]) addQuery(activityID coordt.ActivityID, target K, msg M, findCloser bool, knownClosestNodes []N, numResults int) error {
 	if _, exists := p.queryIndex[activityID]; exists {
 		return ErrDuplicateQuery
 	}
@@ -333,36 +335,13 @@ func (p *Pool[K, N, M]) addQuery(ctx context.Context, activityID coordt.Activity
 		qryCfg.NumResults = numResults
 	}
 
-	qry, err := NewQuery(p.self, activityID, target, msg, iter, knownClosestNodes, qryCfg)
-	if err != nil {
-		return fmt.Errorf("new query: %w", err)
+	var qry *Query[K, N, M]
+	var err error
+	if findCloser {
+		qry, err = NewFindCloserQuery[K, N, M](p.self, activityID, target, iter, knownClosestNodes, qryCfg)
+	} else {
+		qry, err = NewQuery(p.self, activityID, target, msg, iter, knownClosestNodes, qryCfg)
 	}
-
-	p.queries = append(p.queries, qry)
-	p.queryIndex[activityID] = qry
-
-	return nil
-}
-
-// addQuery adds a find closer query to the pool, returning the new query id
-func (p *Pool[K, N, M]) addFindCloserQuery(ctx context.Context, activityID coordt.ActivityID, target K, knownClosestNodes []N, numResults int) error {
-	if _, exists := p.queryIndex[activityID]; exists {
-		return ErrDuplicateQuery
-	}
-	iter := NewClosestNodesIter[K, N](target)
-
-	qryCfg := DefaultQueryConfig()
-	qryCfg.Concurrency = p.cfg.QueryConcurrency
-	qryCfg.RequestTimeout = p.cfg.RequestTimeout
-	qryCfg.Timeout = p.cfg.Timeout
-	qryCfg.Tracer = p.cfg.Tracer
-
-	qryCfg.NumResults = p.cfg.Replication
-	if numResults > 0 {
-		qryCfg.NumResults = numResults
-	}
-
-	qry, err := NewFindCloserQuery[K, N, M](p.self, activityID, target, iter, knownClosestNodes, qryCfg)
 	if err != nil {
 		return fmt.Errorf("new query: %w", err)
 	}
