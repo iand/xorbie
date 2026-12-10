@@ -51,6 +51,155 @@ func TestConfigValidate(t *testing.T) {
 		cfg.ReplicationFactor = 0
 		require.Error(t, cfg.Validate())
 	})
+
+	limits := []struct {
+		name      string
+		batchSize int
+		maxCloser int
+		wantErr   bool
+	}{
+		{name: "limits derived", batchSize: 0, maxCloser: 0, wantErr: false},
+		{name: "batch size negative", batchSize: -1, maxCloser: 0, wantErr: true},
+		{name: "max closer negative", batchSize: 0, maxCloser: -1, wantErr: true},
+		{name: "max closer equals derived batch size", batchSize: 0, maxCloser: 40, wantErr: false},
+		{name: "max closer exceeds derived batch size", batchSize: 0, maxCloser: 41, wantErr: true},
+		{name: "max closer below batch size", batchSize: 10, maxCloser: 5, wantErr: false},
+		{name: "max closer exceeds batch size", batchSize: 10, maxCloser: 11, wantErr: true},
+		{name: "derived max closer follows batch size", batchSize: 10, maxCloser: 0, wantErr: false},
+	}
+	for _, tc := range limits {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+			cfg.ReplicationFactor = 20
+			cfg.AddNodesBatchSize = tc.batchSize
+			cfg.MaxCloserNodes = tc.maxCloser
+			if tc.wantErr {
+				require.Error(t, cfg.Validate())
+			} else {
+				require.NoError(t, cfg.Validate())
+			}
+		})
+	}
+}
+
+// recordingBehaviour records the events it is notified of and performs no work.
+type recordingBehaviour struct {
+	mu       sync.Mutex
+	received []BehaviourEvent
+}
+
+func (r *recordingBehaviour) Ready() <-chan struct{} { return nil }
+
+func (r *recordingBehaviour) Notify(ctx context.Context, ev BehaviourEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.received = append(r.received, ev)
+}
+
+func (r *recordingBehaviour) Perform(ctx context.Context) (BehaviourEvent, bool) { return nil, false }
+
+// TestCoordinatorAddNodesBatches checks that AddNodes passes the nodes other than self to the
+// routing behaviour in events of at most AddNodesBatchSize nodes.
+func TestCoordinatorAddNodesBatches(t *testing.T) {
+	self := tiny.NewNode(0)
+	n1, n2, n3, n4, n5 := tiny.NewNode(1), tiny.NewNode(2), tiny.NewNode(3), tiny.NewNode(4), tiny.NewNode(5)
+
+	testCases := []struct {
+		name  string
+		nodes []tiny.Node
+		want  [][]tiny.Node
+	}{
+		{
+			name:  "empty",
+			nodes: []tiny.Node{},
+			want:  nil,
+		},
+		{
+			name:  "only self",
+			nodes: []tiny.Node{self},
+			want:  nil,
+		},
+		{
+			name:  "one batch",
+			nodes: []tiny.Node{n1, n2},
+			want:  [][]tiny.Node{{n1, n2}},
+		},
+		{
+			name:  "twice batch size plus one",
+			nodes: []tiny.Node{n1, n2, n3, n4, n5},
+			want:  [][]tiny.Node{{n1, n2}, {n3, n4}, {n5}},
+		},
+		{
+			name:  "self removed before batching",
+			nodes: []tiny.Node{n1, self, n2, n3},
+			want:  [][]tiny.Node{{n1, n2}, {n3}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+			cfg.AddNodesBatchSize = 2
+			tele, err := NewTelemetry(cfg.MeterProvider, cfg.TracerProvider)
+			require.NoError(t, err)
+
+			rec := &recordingBehaviour{}
+			c := &Coordinator[tiny.Key, tiny.Node, tiny.Message]{
+				self:             self,
+				cfg:              *cfg,
+				tele:             tele,
+				routingBehaviour: rec,
+			}
+
+			require.NoError(t, c.AddNodes(ctx, tc.nodes))
+
+			var got [][]tiny.Node
+			for _, ev := range rec.received {
+				add, ok := ev.(*EventAddNodes[tiny.Key, tiny.Node])
+				require.True(t, ok, "unexpected event %T", ev)
+				got = append(got, add.NodeIDs)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestCoordinatorResolvesAddNodesLimits checks that NewCoordinator derives zero limits from
+// the replication factor and passes the closer node limit to the network configuration.
+func TestCoordinatorResolvesAddNodesLimits(t *testing.T) {
+	testCases := []struct {
+		name          string
+		batchSize     int
+		maxCloser     int
+		wantBatchSize int
+		wantMaxCloser int
+	}{
+		{name: "both derived", batchSize: 0, maxCloser: 0, wantBatchSize: 8, wantMaxCloser: 8},
+		{name: "max closer derived from batch size", batchSize: 6, maxCloser: 0, wantBatchSize: 6, wantMaxCloser: 6},
+		{name: "both set", batchSize: 6, maxCloser: 5, wantBatchSize: 6, wantMaxCloser: 5},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, nodes, err := linearTopology(2)
+			require.NoError(t, err)
+
+			cfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+			cfg.ReplicationFactor = 4
+			cfg.AddNodesBatchSize = tc.batchSize
+			cfg.MaxCloserNodes = tc.maxCloser
+
+			c, err := NewCoordinator[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, &promptRouter{}, nodes[0].RoutingTable, cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { c.Close() })
+
+			require.Equal(t, tc.wantBatchSize, c.cfg.AddNodesBatchSize)
+			require.Equal(t, tc.wantMaxCloser, c.cfg.MaxCloserNodes)
+			require.Equal(t, tc.wantMaxCloser, c.networkDispatcher.cfg.MaxCloserNodes)
+		})
+	}
 }
 
 func TestExhaustiveQuery(t *testing.T) {

@@ -268,6 +268,66 @@ func (ts *QueryBehaviourBaseTestSuite) TestNotifiesQueryFinished() {
 	kadtest.ReadItem(t, ctx, waiter.Finished())
 }
 
+// TestQueryBehaviourQueuesOneAddNodesPerResponse checks that a successful response queues a
+// single [EventAddNodes] holding all of its closer nodes, and none when it has none.
+func TestQueryBehaviourQueuesOneAddNodesPerResponse(t *testing.T) {
+	_, nodes, err := linearTopology(4)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name   string
+		closer []tiny.Node
+		want   [][]tiny.Node
+	}{
+		{
+			name:   "no closer nodes",
+			closer: []tiny.Node{},
+			want:   nil,
+		},
+		{
+			name:   "two closer nodes",
+			closer: []tiny.Node{nodes[2].NodeID, nodes[3].NodeID},
+			want:   [][]tiny.Node{{nodes[2].NodeID, nodes[3].NodeID}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			target := nodes[3].NodeID.Key()
+			b, err := NewQueryBehaviour[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, DefaultQueryConfig[tiny.Key, tiny.Node]())
+			require.NoError(t, err)
+
+			b.Notify(ctx, &EventStartFindCloserQuery[tiny.Key, tiny.Node, tiny.Message]{
+				ActivityID:        "test",
+				Target:            target,
+				KnownClosestNodes: []tiny.Node{nodes[1].NodeID},
+				Notify:            NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](5),
+				NumResults:        10,
+			})
+			bev, ok := b.Perform(ctx)
+			require.True(t, ok)
+			require.IsType(t, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{}, bev)
+
+			b.Notify(ctx, &EventGetCloserNodesSuccess[tiny.Key, tiny.Node]{
+				ActivityID:  "test",
+				To:          nodes[1].NodeID,
+				Target:      target,
+				CloserNodes: tc.closer,
+			})
+
+			var got [][]tiny.Node
+			for _, ev := range PerformWhileReady(t, ctx, b) {
+				if add, ok := ev.(*EventAddNodes[tiny.Key, tiny.Node]); ok {
+					got = append(got, add.NodeIDs)
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // TestQueryBehaviourRequestConcurrency asserts that a query with more seeds
 // than its request concurrency dispatches up to that concurrency, rather than
 // one request at a time.
@@ -508,7 +568,7 @@ func TestQueryDeadlockRegression(t *testing.T) {
 		ev, ok := c.queryBehaviour.Perform(ctx)
 		require.True(t, ok)
 		switch ev.(type) {
-		case *EventAddNode[tiny.Key, tiny.Node]:
+		case *EventAddNodes[tiny.Key, tiny.Node]:
 			addNode++
 		case *EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]:
 			sendMessage++

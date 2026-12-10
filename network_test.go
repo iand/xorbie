@@ -2,6 +2,7 @@ package xorbie
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,6 +63,108 @@ func TestNetworkDispatcherDropsRequestsBeyondNodeCapacity(t *testing.T) {
 	for _, fev := range failures {
 		require.ErrorIs(t, fev.Err, ErrRequestDropped)
 		require.Equal(t, nodes[1].NodeID, fev.To)
+	}
+}
+
+// closerRouter answers every request immediately with the same closer nodes.
+type closerRouter struct {
+	closer []tiny.Node
+}
+
+var _ coordt.Router[tiny.Key, tiny.Node, tiny.Message] = (*closerRouter)(nil)
+
+func (r *closerRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
+	return tiny.Message{Closer: r.closer}, nil
+}
+
+func (r *closerRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
+	return r.closer, nil
+}
+
+// TestNodeHandlerRejectsTooManyCloserNodes checks that a response holding more closer nodes
+// than the configured limit is reported as a failed request, and one at the limit succeeds.
+func TestNodeHandlerRejectsTooManyCloserNodes(t *testing.T) {
+	to := tiny.NewNode(1)
+	closer := func(n int) []tiny.Node {
+		nodes := make([]tiny.Node, n)
+		for i := range n {
+			nodes[i] = tiny.NewNode(tiny.Key(i + 2))
+		}
+		return nodes
+	}
+
+	testCases := []struct {
+		name     string
+		closer   int
+		send     bool
+		wantType BehaviourEvent
+	}{
+		{
+			name:     "get closer nodes at limit",
+			closer:   3,
+			wantType: &EventGetCloserNodesSuccess[tiny.Key, tiny.Node]{},
+		},
+		{
+			name:     "get closer nodes over limit",
+			closer:   4,
+			wantType: &EventGetCloserNodesFailure[tiny.Key, tiny.Node]{},
+		},
+		{
+			name:     "send message at limit",
+			closer:   3,
+			send:     true,
+			wantType: &EventSendMessageSuccess[tiny.Key, tiny.Node, tiny.Message]{},
+		},
+		{
+			name:     "send message over limit",
+			closer:   4,
+			send:     true,
+			wantType: &EventSendMessageFailure[tiny.Key, tiny.Node, tiny.Message]{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			cfg := DefaultNetworkConfig()
+			cfg.Logger = slog.New(slog.DiscardHandler)
+			cfg.MaxCloserNodes = 3
+
+			h := NewNodeHandler(to, &closerRouter{closer: closer(tc.closer)}, newSlots(cfg.Capacity), cfg, nil)
+			t.Cleanup(h.Close)
+
+			got := make(chan BehaviourEvent, 1)
+			notify := NotifyFunc[BehaviourEvent](func(ctx context.Context, ev BehaviourEvent) {
+				got <- ev
+			})
+
+			var req NodeHandlerRequest = &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
+				ActivityID: "test",
+				To:         to,
+				Target:     to.Key(),
+				Notify:     notify,
+			}
+			if tc.send {
+				req = &EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID: "test",
+					To:         to,
+					Message:    tiny.Message{TargetKey: to.Key()},
+					Notify:     notify,
+				}
+			}
+			require.True(t, h.Notify(ctx, req))
+
+			ev := kadtest.ReadItem(t, ctx, got)
+			require.IsType(t, tc.wantType, ev)
+
+			switch ev := ev.(type) {
+			case *EventGetCloserNodesFailure[tiny.Key, tiny.Node]:
+				require.ErrorIs(t, ev.Err, ErrTooManyCloserNodes)
+			case *EventSendMessageFailure[tiny.Key, tiny.Node, tiny.Message]:
+				require.ErrorIs(t, ev.Err, ErrTooManyCloserNodes)
+			}
+		})
 	}
 }
 

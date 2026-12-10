@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,6 +104,16 @@ type CoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] st
 	// seeds itself with. Kademlia calls this k.
 	ReplicationFactor int
 
+	// AddNodesBatchSize is the most nodes [Coordinator.AddNodes] passes to the routing
+	// behaviour in one event, which bounds the work of one event loop pass. Zero means twice
+	// ReplicationFactor.
+	AddNodesBatchSize int
+
+	// MaxCloserNodes is the most closer nodes a response may hold before it is rejected as
+	// invalid and the request counted as failed. It must not exceed AddNodesBatchSize. Zero
+	// means AddNodesBatchSize.
+	MaxCloserNodes int
+
 	// Network is the configuration used for the [NetworkDispatcher] which sends requests to other nodes.
 	Network NetworkConfig
 
@@ -146,6 +157,27 @@ func (cfg *CoordinatorConfig[K, N, M]) Validate() error {
 		}
 	}
 
+	if cfg.AddNodesBatchSize < 0 {
+		return &coordt.ConfigurationError{
+			Component: "CoordinatorConfig",
+			Err:       fmt.Errorf("add nodes batch size must not be negative"),
+		}
+	}
+
+	if cfg.MaxCloserNodes < 0 {
+		return &coordt.ConfigurationError{
+			Component: "CoordinatorConfig",
+			Err:       fmt.Errorf("max closer nodes must not be negative"),
+		}
+	}
+
+	if batchSize, maxCloser := cfg.addNodesLimits(); maxCloser > batchSize {
+		return &coordt.ConfigurationError{
+			Component: "CoordinatorConfig",
+			Err:       fmt.Errorf("max closer nodes %d must not exceed add nodes batch size %d", maxCloser, batchSize),
+		}
+	}
+
 	// A node handler queues a response with a behaviour before releasing the network
 	// capacity its request held, so each queue keeps that many slots for responses and needs
 	// at least one more for other events.
@@ -166,6 +198,18 @@ func (cfg *CoordinatorConfig[K, N, M]) Validate() error {
 	}
 
 	return nil
+}
+
+func (cfg *CoordinatorConfig[K, N, M]) addNodesLimits() (batchSize, maxCloser int) {
+	batchSize = cfg.AddNodesBatchSize
+	if batchSize == 0 {
+		batchSize = 2 * cfg.ReplicationFactor
+	}
+	maxCloser = cfg.MaxCloserNodes
+	if maxCloser == 0 {
+		maxCloser = batchSize
+	}
+	return batchSize, maxCloser
 }
 
 // DefaultCoordinatorConfig returns a [CoordinatorConfig] with default values.
@@ -229,6 +273,9 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 
 	cfg.Publish.RegionReplication = cfg.ReplicationFactor
 	cfg.Routing.Replication = cfg.ReplicationFactor
+
+	cfg.AddNodesBatchSize, cfg.MaxCloserNodes = cfg.addNodesLimits()
+	cfg.Network.MaxCloserNodes = cfg.MaxCloserNodes
 
 	// initialize a new telemetry struct
 	tele, err := NewTelemetry(cfg.MeterProvider, cfg.TracerProvider)
@@ -818,16 +865,18 @@ func (c *Coordinator[K, N, M]) waitForPublish(ctx context.Context, activityID co
 func (c *Coordinator[K, N, M]) AddNodes(ctx context.Context, ids []N) error {
 	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.AddNodes")
 	defer span.End()
+
+	self := c.self.String()
+	nodes := make([]N, 0, len(ids))
 	for _, id := range ids {
-		if id.String() == c.self.String() {
-			// skip self
-			continue
+		if id.String() != self {
+			nodes = append(nodes, id)
 		}
-
-		c.routingBehaviour.Notify(ctx, &EventAddNode[K, N]{
-			NodeID: id,
+	}
+	for batch := range slices.Chunk(nodes, c.cfg.AddNodesBatchSize) {
+		c.routingBehaviour.Notify(ctx, &EventAddNodes[K, N]{
+			NodeIDs: batch,
 		})
-
 	}
 
 	return nil

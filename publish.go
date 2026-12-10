@@ -508,6 +508,15 @@ func (b *PublishBehaviour[K, N, M]) nextPendingOutbound() (BehaviourEvent, bool)
 	return ev, true
 }
 
+func (b *PublishBehaviour[K, N, M]) queueAddNodesEvent(nodes []N) {
+	if len(nodes) == 0 {
+		return
+	}
+	b.pendingOutbound = append(b.pendingOutbound, &EventAddNodes[K, N]{
+		NodeIDs: nodes,
+	})
+}
+
 func (b *PublishBehaviour[K, N, M]) nextPendingInbound() (CtxEvent[BehaviourEvent], bool) {
 	return b.inbound.dequeue()
 }
@@ -597,11 +606,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 			})
 		}
 
-		for _, info := range ev.CloserNodes {
-			b.pendingOutbound = append(b.pendingOutbound, &EventAddNode[K, N]{
-				NodeID: info,
-			})
-		}
+		b.queueAddNodesEvent(ev.CloserNodes)
 
 		waiter, ok := b.notifiers[ev.ActivityID]
 		if ok {
@@ -641,11 +646,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 		}
 
 	case *EventSendMessageSuccess[K, N, M]:
-		for _, info := range ev.CloserNodes {
-			b.pendingOutbound = append(b.pendingOutbound, &EventAddNode[K, N]{
-				NodeID: info,
-			})
-		}
+		b.queueAddNodesEvent(ev.CloserNodes)
 		if waiter, ok := b.notifiers[ev.ActivityID]; ok {
 			waiter.TryNotifyProgressed(ctx, &EventQueryProgressed[K, N, M]{
 				NodeID:     ev.To,

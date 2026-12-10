@@ -613,6 +613,15 @@ func (r *RoutingBehaviour[K, N]) nextPendingOutbound() (BehaviourEvent, bool) {
 	return ev, true
 }
 
+func (r *RoutingBehaviour[K, N]) queueAddNodesEvent(nodes []N) {
+	if len(nodes) == 0 {
+		return
+	}
+	r.pendingOutbound = append(r.pendingOutbound, &EventAddNodes[K, N]{
+		NodeIDs: nodes,
+	})
+}
+
 // updateReadyStatus signals whether the behaviour has further work to do. It is
 // called at the end of every Perform, passing whether that call produced an
 // event.
@@ -674,17 +683,21 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		// attempt to advance the bootstrap
 		return r.advanceBootstrap(ctx, now, cmd)
 
-	case *EventAddNode[K, N]:
-		span.SetAttributes(attribute.String("event", "EventAddNode"))
-		// Ignore self
-		if r.self.String() == ev.NodeID.String() {
-			break
+	case *EventAddNodes[K, N]:
+		span.SetAttributes(attribute.String("event", "EventAddNodes"))
+		self := r.self.String()
+		for _, id := range ev.NodeIDs {
+			if id.String() == self {
+				continue
+			}
+			cmd := &routing.EventIncludeAddCandidate[K, N]{
+				NodeID: id,
+			}
+			if next, ok := r.advanceInclude(ctx, now, cmd); ok {
+				r.pendingOutbound = append(r.pendingOutbound, next)
+			}
 		}
-		cmd := &routing.EventIncludeAddCandidate[K, N]{
-			NodeID: ev.NodeID,
-		}
-		// attempt to advance the include
-		return r.advanceInclude(ctx, now, cmd)
+		return r.nextPendingOutbound()
 
 	case *EventRoutingUpdated[K, N]:
 		span.SetAttributes(attribute.String("event", "EventRoutingUpdated"), attribute.String("nodeid", ev.NodeID.String()))
@@ -698,11 +711,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		span.SetAttributes(attribute.String("event", "EventGetCloserNodesSuccess"), attribute.String("activityid", string(ev.ActivityID)), attribute.String("nodeid", ev.To.String()))
 		switch ev.ActivityID {
 		case routing.BootstrapActivityID:
-			for _, info := range ev.CloserNodes {
-				r.pendingOutbound = append(r.pendingOutbound, &EventAddNode[K, N]{
-					NodeID: info,
-				})
-			}
+			r.queueAddNodesEvent(ev.CloserNodes)
 			cmd := &routing.EventBootstrapFindCloserResponse[K, N]{
 				NodeID:      ev.To,
 				CloserNodes: ev.CloserNodes,
@@ -743,11 +752,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 			return r.advanceProbe(ctx, now, cmd)
 
 		case routing.ExploreActivityID:
-			for _, info := range ev.CloserNodes {
-				r.pendingOutbound = append(r.pendingOutbound, &EventAddNode[K, N]{
-					NodeID: info,
-				})
-			}
+			r.queueAddNodesEvent(ev.CloserNodes)
 			cmd := &routing.EventExploreFindCloserResponse[K, N]{
 				NodeID:      ev.To,
 				CloserNodes: ev.CloserNodes,

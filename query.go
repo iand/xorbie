@@ -387,7 +387,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			ActivityID: ev.ActivityID,
 		}
 	case *EventGetCloserNodesSuccess[K, N]:
-		p.queueAddNodeEvents(ev.CloserNodes)
+		p.queueAddNodesEvent(ev.CloserNodes)
 		waiter, ok := p.notifiers[ev.ActivityID]
 		if ok {
 			// The pool has not advanced on this response yet, so its stats do not count it. This
@@ -416,7 +416,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			Error:      ev.Err,
 		}
 	case *EventSendMessageSuccess[K, N, M]:
-		p.queueAddNodeEvents(ev.CloserNodes)
+		p.queueAddNodesEvent(ev.CloserNodes)
 		waiter, ok := p.notifiers[ev.ActivityID]
 		if ok {
 			// The pool has not advanced on this response yet, so its stats do not count it. This
@@ -607,12 +607,13 @@ func (p *QueryBehaviour[K, N, M]) notifyQueryFinished(ctx context.Context, ev *E
 	delete(p.notifiers, ev.ActivityID)
 }
 
-func (p *QueryBehaviour[K, N, M]) queueAddNodeEvents(nodes []N) {
-	for _, info := range nodes {
-		p.pendingOutbound = append(p.pendingOutbound, &EventAddNode[K, N]{
-			NodeID: info,
-		})
+func (p *QueryBehaviour[K, N, M]) queueAddNodesEvent(nodes []N) {
+	if len(nodes) == 0 {
+		return
 	}
+	p.pendingOutbound = append(p.pendingOutbound, &EventAddNodes[K, N]{
+		NodeIDs: nodes,
+	})
 }
 
 func (p *QueryBehaviour[K, N, M]) queueNonConnectivityEvent(nid N) {

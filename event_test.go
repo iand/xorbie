@@ -5,7 +5,7 @@ import "github.com/iand/xorbie/internal/tiny"
 var _ NetworkCommand = (*EventOutboundGetCloserNodes[tiny.Key, tiny.Node])(nil)
 
 var (
-	_ RoutingCommand = (*EventAddNode[tiny.Key, tiny.Node])(nil)
+	_ RoutingCommand = (*EventAddNodes[tiny.Key, tiny.Node])(nil)
 	_ RoutingCommand = (*EventStartBootstrap[tiny.Key, tiny.Node])(nil)
 )
 

@@ -394,8 +394,8 @@ func TestRoutingAddNodeInfoSendsEvent(t *testing.T) {
 	routingBehaviour, err := ComposeRoutingBehaviour(self, idleBootstrap(), include, idleProbe(), idleExplore(), cfg)
 	require.NoError(t, err)
 
-	ev := &EventAddNode[tiny.Key, tiny.Node]{
-		NodeID: nodes[2].NodeID,
+	ev := &EventAddNodes[tiny.Key, tiny.Node]{
+		NodeIDs: []tiny.Node{nodes[2].NodeID},
 	}
 
 	routingBehaviour.Notify(ctx, ev)
@@ -403,9 +403,110 @@ func TestRoutingAddNodeInfoSendsEvent(t *testing.T) {
 
 	// the event that should be passed to the include state machine
 	expected := &routing.EventIncludeAddCandidate[tiny.Key, tiny.Node]{
-		NodeID: ev.NodeID,
+		NodeID: nodes[2].NodeID,
 	}
 	require.Equal(t, expected, include.first())
+}
+
+// TestRoutingAddNodesBatch checks that one Perform passes every node of an [EventAddNodes]
+// to include as a candidate, in order and without the self node.
+func TestRoutingAddNodesBatch(t *testing.T) {
+	_, nodes, err := linearTopology(5)
+	require.NoError(t, err)
+
+	self := nodes[0].NodeID
+
+	testCases := []struct {
+		name  string
+		batch []tiny.Node
+		want  []tiny.Node
+	}{
+		{
+			name:  "empty",
+			batch: []tiny.Node{},
+			want:  nil,
+		},
+		{
+			name:  "single",
+			batch: []tiny.Node{nodes[2].NodeID},
+			want:  []tiny.Node{nodes[2].NodeID},
+		},
+		{
+			name:  "several in order",
+			batch: []tiny.Node{nodes[4].NodeID, nodes[2].NodeID, nodes[3].NodeID},
+			want:  []tiny.Node{nodes[4].NodeID, nodes[2].NodeID, nodes[3].NodeID},
+		},
+		{
+			name:  "self skipped",
+			batch: []tiny.Node{nodes[2].NodeID, self, nodes[3].NodeID},
+			want:  []tiny.Node{nodes[2].NodeID, nodes[3].NodeID},
+		},
+		{
+			name:  "only self",
+			batch: []tiny.Node{self},
+			want:  nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			include := NewRecordingSM[routing.IncludeEvent, routing.IncludeState](&routing.StateIncludeIdle{})
+			cfg := DefaultRoutingConfig[tiny.Key, tiny.Node]()
+			b, err := ComposeRoutingBehaviour(self, idleBootstrap(), include, idleProbe(), idleExplore(), cfg)
+			require.NoError(t, err)
+
+			b.Notify(ctx, &EventAddNodes[tiny.Key, tiny.Node]{NodeIDs: tc.batch})
+			b.Perform(ctx)
+
+			var got []tiny.Node
+			for _, ev := range include.Received {
+				if add, ok := ev.(*routing.EventIncludeAddCandidate[tiny.Key, tiny.Node]); ok {
+					got = append(got, add.NodeID)
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestRoutingAddNodesStartsEveryCheck checks that when one [EventAddNodes] lets include start
+// several connectivity checks, the behaviour emits a request for each of them.
+func TestRoutingAddNodesStartsEveryCheck(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	_, nodes, err := linearTopology(5)
+	require.NoError(t, err)
+
+	self := nodes[0].NodeID
+	rt := nodes[0].RoutingTable
+
+	batch := []tiny.Node{nodes[2].NodeID, nodes[3].NodeID, nodes[4].NodeID}
+	for _, n := range batch {
+		_, intable := rt.GetNode(n.Key())
+		require.False(t, intable, "node %v already in routing table", n)
+	}
+
+	icfg := routing.DefaultIncludeConfig()
+	icfg.Concurrency = 3
+	include, err := routing.NewInclude(rt, icfg)
+	require.NoError(t, err)
+
+	cfg := DefaultRoutingConfig[tiny.Key, tiny.Node]()
+	b, err := ComposeRoutingBehaviour(self, idleBootstrap(), include, idleProbe(), idleExplore(), cfg)
+	require.NoError(t, err)
+
+	b.Notify(ctx, &EventAddNodes[tiny.Key, tiny.Node]{NodeIDs: batch})
+
+	var checked []tiny.Node
+	for _, ev := range PerformWhileReady(t, ctx, b) {
+		if oev, ok := ev.(*EventOutboundGetCloserNodes[tiny.Key, tiny.Node]); ok {
+			require.Equal(t, routing.IncludeActivityID, oev.ActivityID)
+			checked = append(checked, oev.To)
+		}
+	}
+	require.Equal(t, batch, checked)
 }
 
 func TestRoutingIncludeGetClosestNodesSuccess(t *testing.T) {
@@ -507,8 +608,8 @@ func TestRoutingIncludedNodeAddToProbeList(t *testing.T) {
 		require.False(t, intable)
 
 		// notify that there is a new node to be included
-		routingBehaviour.Notify(ctx, &EventAddNode[tiny.Key, tiny.Node]{
-			NodeID: candidate,
+		routingBehaviour.Notify(ctx, &EventAddNodes[tiny.Key, tiny.Node]{
+			NodeIDs: []tiny.Node{candidate},
 		})
 
 		// collect the result of the notify
@@ -962,7 +1063,7 @@ func TestRoutingFollowUpsSurviveFullQueue(t *testing.T) {
 		b, err = ComposeRoutingBehaviour(self, idleBootstrap(), include, probe, idleExplore(), cfg)
 		require.NoError(t, err)
 
-		b.Notify(ctx, &EventAddNode[tiny.Key, tiny.Node]{NodeID: candidate})
+		b.Notify(ctx, &EventAddNodes[tiny.Key, tiny.Node]{NodeIDs: []tiny.Node{candidate}})
 		DrainBehaviour(t, ctx, b)
 
 		require.Contains(t, probe.Received, routing.ProbeEvent(&routing.EventProbeAdd[tiny.Key, tiny.Node]{NodeID: candidate}))

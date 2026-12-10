@@ -163,8 +163,8 @@ func buildWaitingIncludeBehaviour(t *testing.T, ctx context.Context) Behaviour[B
 	b, err := ComposeRoutingBehaviour(nodes[0].NodeID, idleBootstrap(), include, idleProbe(), idleExplore(), cfg)
 	require.NoError(t, err)
 
-	b.Notify(ctx, &EventAddNode[tiny.Key, tiny.Node]{
-		NodeID: nodes[len(nodes)-1].NodeID,
+	b.Notify(ctx, &EventAddNodes[tiny.Key, tiny.Node]{
+		NodeIDs: []tiny.Node{nodes[len(nodes)-1].NodeID},
 	})
 
 	return b

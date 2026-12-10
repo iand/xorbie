@@ -22,6 +22,10 @@ import (
 // available for it, either for the node it was addressed to or across all nodes.
 var ErrRequestDropped = errors.New("request dropped")
 
+// ErrTooManyCloserNodes is the error reported for a response rejected because it holds more
+// closer nodes than [NetworkConfig.MaxCloserNodes].
+var ErrTooManyCloserNodes = errors.New("too many closer nodes")
+
 // NetworkConfig configures a [NetworkDispatcher].
 type NetworkConfig struct {
 	// Logger is a structured logger that will be used when logging.
@@ -44,6 +48,10 @@ type NetworkConfig struct {
 	// IdleTimeout is how long an unused node handler is kept before it is evicted and the
 	// goroutine it uses to send messages is released.
 	IdleTimeout time.Duration
+
+	// MaxCloserNodes is the most closer nodes a response may hold before it is rejected as
+	// invalid, set by a [Coordinator] from [CoordinatorConfig.MaxCloserNodes].
+	MaxCloserNodes int
 }
 
 // Validate checks the configuration options and returns an error if any have invalid values.
@@ -90,6 +98,13 @@ func (cfg *NetworkConfig) Validate() error {
 		}
 	}
 
+	if cfg.MaxCloserNodes < 1 {
+		return &coordt.ConfigurationError{
+			Component: "NetworkConfig",
+			Err:       fmt.Errorf("max closer nodes must be greater than zero"),
+		}
+	}
+
 	return nil
 }
 
@@ -102,6 +117,8 @@ func DefaultNetworkConfig() *NetworkConfig {
 		Capacity:     256,         // MAGIC
 		NodeCapacity: 3,           // MAGIC
 		IdleTimeout:  time.Minute, // MAGIC
+
+		MaxCloserNodes: 40, // MAGIC
 	}
 }
 
@@ -331,6 +348,10 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	self   N
 	rtr    coordt.Router[K, N, M]
 	tracer trace.Tracer
+	logger *slog.Logger
+
+	// maxCloserNodes is the most closer nodes a response may hold before it is rejected.
+	maxCloserNodes int
 
 	// slots is the capacity shared with every other node handler, and nodeSlots the
 	// capacity of this handler alone. A request holds one of each from the moment it is
@@ -359,15 +380,17 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 // NewNodeHandler returns a new [NodeHandler] that sends requests to node self through rtr.
 func NewNodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, rtr coordt.Router[K, N, M], slots *slots, cfg *NetworkConfig, onIdle func(*NodeHandler[K, N, M]) bool) *NodeHandler[K, N, M] {
 	h := &NodeHandler[K, N, M]{
-		self:        self,
-		rtr:         rtr,
-		tracer:      cfg.Tracer,
-		slots:       slots,
-		nodeSlots:   newSlots(cfg.NodeCapacity),
-		pending:     make(chan CtxEvent[NodeHandlerRequest], cfg.NodeCapacity),
-		idleTimeout: cfg.IdleTimeout,
-		onIdle:      onIdle,
-		done:        make(chan struct{}),
+		self:           self,
+		rtr:            rtr,
+		tracer:         cfg.Tracer,
+		logger:         cfg.Logger,
+		maxCloserNodes: cfg.MaxCloserNodes,
+		slots:          slots,
+		nodeSlots:      newSlots(cfg.NodeCapacity),
+		pending:        make(chan CtxEvent[NodeHandlerRequest], cfg.NodeCapacity),
+		idleTimeout:    cfg.IdleTimeout,
+		onIdle:         onIdle,
+		done:           make(chan struct{}),
 	}
 	h.stopped, h.stop = context.WithCancel(context.Background())
 
@@ -449,6 +472,9 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 			break
 		}
 		nodes, err := h.rtr.GetClosestNodes(ctx, h.self, cmd.Target, cmd.Deadline)
+		if err == nil {
+			err = h.checkCloserNodes(len(nodes))
+		}
 		if err != nil {
 			cmd.Notify.Notify(ctx, &EventGetCloserNodesFailure[K, N]{
 				ActivityID: cmd.ActivityID,
@@ -470,6 +496,9 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 			break
 		}
 		resp, err := h.rtr.SendMessage(ctx, h.self, cmd.Message, cmd.Deadline)
+		if err == nil {
+			err = h.checkCloserNodes(len(resp.CloserNodes()))
+		}
 		if err != nil {
 			cmd.Notify.Notify(ctx, &EventSendMessageFailure[K, N, M]{
 				ActivityID: cmd.ActivityID,
@@ -490,6 +519,14 @@ func (h *NodeHandler[K, N, M]) send(ctx context.Context, ev NodeHandlerRequest) 
 	default:
 		panic(fmt.Sprintf("unexpected command type: %T", cmd))
 	}
+}
+
+func (h *NodeHandler[K, N, M]) checkCloserNodes(n int) error {
+	if n <= h.maxCloserNodes {
+		return nil
+	}
+	h.logger.Warn("rejected response with too many closer nodes", logAttrNodeID(h.self), slog.Int("closer_nodes", n), slog.Int("limit", h.maxCloserNodes))
+	return fmt.Errorf("%w: %d, limit %d", ErrTooManyCloserNodes, n, h.maxCloserNodes)
 }
 
 // Close stops the handler from sending any further requests and discards the requests it

@@ -167,13 +167,13 @@ func (*EventStartFollowUpPublish[K, N, M]) behaviourEvent()   {}
 func (*EventStartStaticPublish[K, N, M]) behaviourEvent()     {}
 func (*EventStartOptimisticPublish[K, N, M]) behaviourEvent() {}
 
-// EventAddNode notifies the routing behaviour of a potential new node.
-type EventAddNode[K kad.Key[K], N kad.NodeID[K]] struct {
-	NodeID N
+// EventAddNodes notifies the routing behaviour of potential new nodes.
+type EventAddNodes[K kad.Key[K], N kad.NodeID[K]] struct {
+	NodeIDs []N
 }
 
-func (*EventAddNode[K, N]) behaviourEvent() {}
-func (*EventAddNode[K, N]) routingCommand() {}
+func (*EventAddNodes[K, N]) behaviourEvent() {}
+func (*EventAddNodes[K, N]) routingCommand() {}
 
 // EventGetCloserNodesSuccess notifies a behaviour that a GetCloserNodes request, initiated by an
 // [EventOutboundGetCloserNodes] event has produced a successful response.
