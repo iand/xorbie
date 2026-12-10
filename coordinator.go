@@ -69,6 +69,9 @@ type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// nse estimates the number of nodes in the network from the results of completed lookups
 	nse *netsize.Estimator[K, N]
 
+	// gauges is the registration of the network size gauge callback, released by Close.
+	gauges metric.Registration
+
 	// routingNotifierMu guards access to routingNotifier which may be changed during coordinator operation
 	routingNotifierMu sync.RWMutex
 
@@ -185,12 +188,12 @@ func DefaultCoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K,
 	cfg.Routing.Meter = cfg.MeterProvider.Meter(meterName)
 
 	cfg.Publish = *DefaultPublishConfig[K, N, M]()
-	cfg.Publish.Logger = cfg.Logger
+	cfg.Publish.Logger = cfg.Logger.With("behaviour", "publish")
 	cfg.Publish.Tracer = cfg.TracerProvider.Tracer(tracerName)
 	cfg.Publish.Meter = cfg.MeterProvider.Meter(meterName)
 
 	cfg.Network = *DefaultNetworkConfig()
-	cfg.Network.Logger = cfg.Logger
+	cfg.Network.Logger = cfg.Logger.With("behaviour", "network")
 	cfg.Network.Tracer = cfg.TracerProvider.Tracer(tracerName)
 	cfg.Network.Meter = cfg.MeterProvider.Meter(meterName)
 
@@ -241,70 +244,6 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	cfg.Query.NetworkSize = nse
 	cfg.Routing.NetworkSize = nse
 
-	_, err = behaviourMeter.Int64ObservableGauge(
-		"network_size",
-		metric.WithDescription("Estimated number of nodes in the network"),
-		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
-			est, err := nse.Estimate(time.Now())
-			if err != nil {
-				return nil
-			}
-			o.Observe(int64(est.Size))
-			return nil
-		}),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create network_size gauge: %w", err)
-	}
-
-	_, err = behaviourMeter.Float64ObservableGauge(
-		"network_size_stderr",
-		metric.WithDescription("Standard error of the network size estimate"),
-		metric.WithFloat64Callback(func(ctx context.Context, o metric.Float64Observer) error {
-			est, err := nse.Estimate(time.Now())
-			if err != nil {
-				return nil
-			}
-			o.Observe(est.StdErr)
-			return nil
-		}),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create network_size_stderr gauge: %w", err)
-	}
-
-	_, err = behaviourMeter.Float64ObservableGauge(
-		"network_size_fit",
-		metric.WithDescription("Goodness of fit of the network size estimate"),
-		metric.WithFloat64Callback(func(ctx context.Context, o metric.Float64Observer) error {
-			est, err := nse.Estimate(time.Now())
-			if err != nil {
-				return nil
-			}
-			o.Observe(est.Fit)
-			return nil
-		}),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create network_size_fit gauge: %w", err)
-	}
-
-	_, err = behaviourMeter.Int64ObservableGauge(
-		"network_size_samples",
-		metric.WithDescription("Number of samples behind the network size estimate"),
-		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
-			est, err := nse.Estimate(time.Now())
-			if err != nil {
-				return nil
-			}
-			o.Observe(int64(est.Samples))
-			return nil
-		}),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create network_size_samples gauge: %w", err)
-	}
-
 	queryBehaviour, err := NewQueryBehaviour[K, N, M](self, &cfg.Query)
 	if err != nil {
 		return nil, fmt.Errorf("query behaviour: %w", err)
@@ -341,6 +280,11 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	routingBehaviour.inbound.setReserve(cfg.Network.Capacity)
 	publishBehaviour.inbound.setReserve(cfg.Network.Capacity)
 
+	gauges, err := registerNetworkSizeGauges(behaviourMeter, nse.Estimate)
+	if err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	d := &Coordinator[K, N, M]{
@@ -350,6 +294,7 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		rtr:    rtr,
 		rt:     rt,
 		nse:    nse,
+		gauges: gauges,
 		cancel: cancel,
 		done:   make(chan struct{}),
 		closed: make(chan struct{}),
@@ -372,6 +317,10 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 func (c *Coordinator[K, N, M]) Close() error {
 	c.closeOnce.Do(func() {
 		c.stopEventLoop()
+
+		if err := c.gauges.Unregister(); err != nil {
+			c.cfg.Logger.Debug("failed to unregister network size gauges", logAttrError(err))
+		}
 
 		// the event loop has exited so no further work can be dispatched to the
 		// node handlers, stop them and release their goroutines
@@ -953,75 +902,44 @@ func (w *BufferedRoutingNotifier[K, N]) Notify(ctx context.Context, ev RoutingNo
 
 // Expect blocks until a [RoutingNotification] of the same type as expected is seen, or the context is done.
 func (w *BufferedRoutingNotifier[K, N]) Expect(ctx context.Context, expected RoutingNotification) (RoutingNotification, error) {
-	for {
-		// look in buffered events
-		w.mu.Lock()
-		for i, ev := range w.buffered {
-			if reflect.TypeOf(ev) == reflect.TypeOf(expected) {
-				// remove first from buffer and return it
-				w.buffered = w.buffered[:i+copy(w.buffered[i:], w.buffered[i+1:])]
-				w.mu.Unlock()
-				return ev, nil
-			}
-		}
-		w.mu.Unlock()
-
-		// wait to be signaled that there is a new event
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("test deadline exceeded while waiting for event %T", expected)
-		case <-w.signal:
-		}
-	}
+	return expectNotification(ctx, w, fmt.Sprintf("event %T", expected), func(ev RoutingNotification) bool {
+		return reflect.TypeOf(ev) == reflect.TypeOf(expected)
+	})
 }
 
 // ExpectRoutingUpdated blocks until an [EventRoutingUpdated] event is seen for the specified node id
 func (w *BufferedRoutingNotifier[K, N]) ExpectRoutingUpdated(ctx context.Context, id N) (*EventRoutingUpdated[K, N], error) {
-	for {
-		// look in buffered events
-		w.mu.Lock()
-		for i, ev := range w.buffered {
-			if tev, ok := ev.(*EventRoutingUpdated[K, N]); ok {
-				if id.String() == tev.NodeID.String() {
-					// remove first from buffer and return it
-					w.buffered = w.buffered[:i+copy(w.buffered[i:], w.buffered[i+1:])]
-					w.mu.Unlock()
-					return tev, nil
-				}
-			}
-		}
-		w.mu.Unlock()
-
-		// wait to be signaled that there is a new event
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("test deadline exceeded while waiting for routing updated event")
-		case <-w.signal:
-		}
-	}
+	return expectNotification(ctx, w, "routing updated event", func(ev *EventRoutingUpdated[K, N]) bool {
+		return id.String() == ev.NodeID.String()
+	})
 }
 
 // ExpectRoutingRemoved blocks until an [EventRoutingRemoved] event is seen for the specified node id
 func (w *BufferedRoutingNotifier[K, N]) ExpectRoutingRemoved(ctx context.Context, id N) (*EventRoutingRemoved[K, N], error) {
+	return expectNotification(ctx, w, "routing removed event", func(ev *EventRoutingRemoved[K, N]) bool {
+		return id.String() == ev.NodeID.String()
+	})
+}
+
+// expectNotification blocks until w holds a notification of type E that match accepts, removes
+// that notification from the buffer and returns it, or returns an error naming what once ctx is
+// done.
+func expectNotification[E RoutingNotification, K kad.Key[K], N kad.NodeID[K]](ctx context.Context, w *BufferedRoutingNotifier[K, N], what string, match func(E) bool) (E, error) {
 	for {
-		// look in buffered events
 		w.mu.Lock()
 		for i, ev := range w.buffered {
-			if tev, ok := ev.(*EventRoutingRemoved[K, N]); ok {
-				if id.String() == tev.NodeID.String() {
-					// remove first from buffer and return it
-					w.buffered = w.buffered[:i+copy(w.buffered[i:], w.buffered[i+1:])]
-					w.mu.Unlock()
-					return tev, nil
-				}
+			if tev, ok := ev.(E); ok && match(tev) {
+				w.buffered = w.buffered[:i+copy(w.buffered[i:], w.buffered[i+1:])]
+				w.mu.Unlock()
+				return tev, nil
 			}
 		}
 		w.mu.Unlock()
 
-		// wait to be signaled that there is a new event
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("test deadline exceeded while waiting for routing removed event")
+			var zero E
+			return zero, fmt.Errorf("test deadline exceeded while waiting for %s", what)
 		case <-w.signal:
 		}
 	}

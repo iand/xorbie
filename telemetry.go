@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/iand/xorbie/coordt"
+	"github.com/iand/xorbie/netsize"
 )
 
 // meterName and tracerName name this package as the source of the telemetry it emits.
@@ -64,6 +65,59 @@ func NewTelemetry(meterProvider metric.MeterProvider, tracerProvider trace.Trace
 	}
 
 	return t, nil
+}
+
+// registerNetworkSizeGauges registers the network size gauges on meter and a callback that
+// observes all four from one call to estimate per collection.
+func registerNetworkSizeGauges(meter metric.Meter, estimate func(time.Time) (netsize.Estimate, error)) (metric.Registration, error) {
+	size, err := meter.Int64ObservableGauge(
+		"network_size",
+		metric.WithDescription("Estimated number of nodes in the network"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create network_size gauge: %w", err)
+	}
+
+	stderr, err := meter.Float64ObservableGauge(
+		"network_size_stderr",
+		metric.WithDescription("Standard error of the network size estimate"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create network_size_stderr gauge: %w", err)
+	}
+
+	fit, err := meter.Float64ObservableGauge(
+		"network_size_fit",
+		metric.WithDescription("Goodness of fit of the network size estimate"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create network_size_fit gauge: %w", err)
+	}
+
+	samples, err := meter.Int64ObservableGauge(
+		"network_size_samples",
+		metric.WithDescription("Number of samples behind the network size estimate"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create network_size_samples gauge: %w", err)
+	}
+
+	reg, err := meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		est, err := estimate(time.Now())
+		if err != nil {
+			return nil
+		}
+		o.ObserveInt64(size, int64(est.Size))
+		o.ObserveFloat64(stderr, est.StdErr)
+		o.ObserveFloat64(fit, est.Fit)
+		o.ObserveInt64(samples, int64(est.Samples))
+		return nil
+	}, size, stderr, fit, samples)
+	if err != nil {
+		return nil, fmt.Errorf("register network size callback: %w", err)
+	}
+
+	return reg, nil
 }
 
 // logAttrNodeID returns a log attribute carrying a node's identifier.

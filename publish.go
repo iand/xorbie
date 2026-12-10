@@ -60,7 +60,8 @@ type PublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	// if it is nil.
 	RecordSource func(k K) M
 
-	// RegionReplication is the number of closest nodes a region publish stores each key with.
+	// RegionReplication is the number of closest nodes a region publish stores each key with, set
+	// by a [Coordinator] from [CoordinatorConfig.ReplicationFactor].
 	RegionReplication int
 
 	// RegionMaxInFlight is the greatest number of per-key publishes a region publish may have in

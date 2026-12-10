@@ -14,6 +14,7 @@ import (
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/internal/kadtest"
 	"github.com/iand/xorbie/internal/tiny"
+	"github.com/iand/xorbie/netsize"
 )
 
 // collectSums reads every instrument the reader holds and returns the single data point of
@@ -39,6 +40,10 @@ func collectSums(t *testing.T, reader sdkmetric.Reader) map[string]float64 {
 			case metricdata.Gauge[int64]:
 				for _, dp := range data.DataPoints {
 					sums[m.Name] = float64(dp.Value)
+				}
+			case metricdata.Gauge[float64]:
+				for _, dp := range data.DataPoints {
+					sums[m.Name] = dp.Value
 				}
 			}
 		}
@@ -66,6 +71,57 @@ func TestTelemetryRecordsEventLoopOccupancy(t *testing.T) {
 
 	require.InDelta(t, 0.2, sums["coordinator_event_loop_busy_seconds"], 1e-9)
 	require.Equal(t, float64(2), sums["coordinator_event_loop_passes"])
+}
+
+// TestNetworkSizeGaugesEstimateOncePerCollection checks that one collection of the network size
+// gauges makes one estimate and observes all four values from it, and that a collection after
+// the registration is released makes no estimate.
+func TestNetworkSizeGaugesEstimateOncePerCollection(t *testing.T) {
+	testCases := []struct {
+		name string
+		est  netsize.Estimate
+		err  error
+		want map[string]float64
+	}{
+		{
+			name: "estimate available",
+			est:  netsize.Estimate{Size: 1000, StdErr: 12.5, Fit: 1.25, Samples: 40},
+			want: map[string]float64{
+				"network_size":         1000,
+				"network_size_stderr":  12.5,
+				"network_size_fit":     1.25,
+				"network_size_samples": 40,
+			},
+		},
+		{
+			name: "not enough data",
+			err:  netsize.ErrNotEnoughData,
+			want: map[string]float64{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+
+			calls := 0
+			estimate := func(time.Time) (netsize.Estimate, error) {
+				calls++
+				return tc.est, tc.err
+			}
+
+			reg, err := registerNetworkSizeGauges(provider.Meter(meterName), estimate)
+			require.NoError(t, err)
+
+			require.Equal(t, tc.want, collectSums(t, reader))
+			require.Equal(t, 1, calls, "estimates made by one collection")
+
+			require.NoError(t, reg.Unregister())
+			collectSums(t, reader)
+			require.Equal(t, 1, calls, "a collection after Unregister made an estimate")
+		})
+	}
 }
 
 // TestCoordinatorReportsThroughInjectedProvider checks that the instruments held by the
