@@ -2,6 +2,7 @@ package xorbie
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -756,6 +757,70 @@ func TestCoordinatorCancelledPublishFreesItsSlot(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, rtr.contacts(), active+1)
 	})
+}
+
+// TestCoordinatorPublishPoolConcurrency checks that the coordinator runs no more publishes at once
+// than PublishConfig.PoolConcurrency allows.
+func TestCoordinatorPublishPoolConcurrency(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				_, nodes, err := linearTopology(5)
+				require.NoError(t, err)
+
+				ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+				ccfg.Publish.PoolConcurrency = concurrency
+
+				rtr := &silentRouter{}
+				c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+				// four publishes, each to a different node that never answers
+				msg := tiny.Message{Content: "store this", TargetKey: nodes[4].NodeID.Key()}
+				for _, n := range nodes[1:] {
+					go func() { _, _ = c.PublishStatic(ctx, msg, []tiny.Node{n.NodeID}, 1) }()
+				}
+				synctest.Wait()
+				require.Len(t, rtr.contacts(), concurrency)
+			})
+		})
+	}
+}
+
+// TestCoordinatorPublishFollowUpRequestConcurrency checks that a follow up publish sends no more
+// lookup requests at once than PublishConfig.FollowUpRequestConcurrency allows.
+func TestCoordinatorPublishFollowUpRequestConcurrency(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				self := tiny.NewNode(0)
+				rt, err := triert.New(self, nil)
+				require.NoError(t, err)
+				for k := range tiny.Key(4) {
+					require.True(t, rt.AddNode(tiny.NewNode(k+1)))
+				}
+
+				ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+				ccfg.Publish.FollowUpRequestConcurrency = concurrency
+
+				rtr := &silentRouter{}
+				c, err := NewCoordinator(self, rtr, rt, ccfg)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+				// the lookup starts from the four nodes in the table, none of which answers
+				msg := tiny.Message{Content: "store this", TargetKey: tiny.Key(8)}
+				go func() { _, _ = c.PublishFollowUp(ctx, msg) }()
+				synctest.Wait()
+				require.Len(t, rtr.contacts(), concurrency)
+			})
+		})
+	}
 }
 
 // TestCoordinatorExploresOnSchedule checks that a coordinator that is told to do nothing

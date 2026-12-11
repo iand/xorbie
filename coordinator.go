@@ -308,6 +308,9 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 
 	bpCfg := publish.DefaultPoolConfig()
 	bpCfg.Tracer = tele.Tracer
+	bpCfg.Concurrency = cfg.Publish.PoolConcurrency
+	bpCfg.Optimistic.RequestConcurrency = cfg.Publish.OptimisticRequestConcurrency
+	bpCfg.FollowUp.RequestConcurrency = cfg.Publish.FollowUpRequestConcurrency
 	bpCfg.Optimistic.ReplicationFactor = cfg.ReplicationFactor
 	bpCfg.FollowUp.NumResults = cfg.ReplicationFactor
 	bpCfg.Optimistic.IndividualCertainty = cfg.Publish.OptimisticIndividualCertainty

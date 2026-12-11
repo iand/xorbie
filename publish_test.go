@@ -362,6 +362,33 @@ func idlePublishSurvey() *RecordingSM[publish.SurveyEvent, publish.SurveyState] 
 // publishTargetFn is a survey target function that always returns the zero key.
 func publishTargetFn(bitstr.Key) (tiny.Key, error) { return tiny.Key(0), nil }
 
+func TestPublishConfigValidateConcurrency(t *testing.T) {
+	testCases := []struct {
+		name string
+		set  func(cfg *PublishConfig[tiny.Key, tiny.Node, tiny.Message], v int)
+	}{
+		{"pool concurrency", func(cfg *PublishConfig[tiny.Key, tiny.Node, tiny.Message], v int) { cfg.PoolConcurrency = v }},
+		{"optimistic request concurrency", func(cfg *PublishConfig[tiny.Key, tiny.Node, tiny.Message], v int) {
+			cfg.OptimisticRequestConcurrency = v
+		}},
+		{"follow up request concurrency", func(cfg *PublishConfig[tiny.Key, tiny.Node, tiny.Message], v int) { cfg.FollowUpRequestConcurrency = v }},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, v := range []int{0, -1} {
+				cfg := DefaultPublishConfig[tiny.Key, tiny.Node, tiny.Message]()
+				tc.set(cfg, v)
+				require.Error(t, cfg.Validate(), "value %d", v)
+			}
+
+			cfg := DefaultPublishConfig[tiny.Key, tiny.Node, tiny.Message]()
+			tc.set(cfg, 1)
+			require.NoError(t, cfg.Validate())
+		})
+	}
+}
+
 func TestPublishConfigValidateSurvey(t *testing.T) {
 	t.Run("survey fields unchecked when survey disabled", func(t *testing.T) {
 		cfg := DefaultPublishConfig[tiny.Key, tiny.Node, tiny.Message]()

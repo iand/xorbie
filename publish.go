@@ -44,6 +44,18 @@ type PublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct
 	// that is not itself an error counts as a success.
 	VerifyResponse func(req, resp M) error
 
+	// PoolConcurrency is the maximum number of follow up and optimistic publishes that may run at
+	// once. Further publishes wait for one to finish.
+	PoolConcurrency int
+
+	// OptimisticRequestConcurrency is the maximum number of lookup requests an optimistic publish
+	// may have in flight while it walks towards the key. It does not limit store requests.
+	OptimisticRequestConcurrency int
+
+	// FollowUpRequestConcurrency is the maximum number of lookup requests a follow up publish may
+	// have in flight while it finds the closest nodes. It does not limit store requests.
+	FollowUpRequestConcurrency int
+
 	// OptimisticIndividualCertainty is how sure an optimistic publish must be that a node it
 	// stores with during its lookup is really one of the ReplicationFactor closest to the key.
 	OptimisticIndividualCertainty float64
@@ -132,6 +144,27 @@ func (cfg *PublishConfig[K, N, M]) Validate() error {
 		}
 	}
 
+	if cfg.PoolConcurrency < 1 {
+		return &coordt.ConfigurationError{
+			Component: "PublishConfig",
+			Err:       fmt.Errorf("pool concurrency must be greater than zero"),
+		}
+	}
+
+	if cfg.OptimisticRequestConcurrency < 1 {
+		return &coordt.ConfigurationError{
+			Component: "PublishConfig",
+			Err:       fmt.Errorf("optimistic request concurrency must be greater than zero"),
+		}
+	}
+
+	if cfg.FollowUpRequestConcurrency < 1 {
+		return &coordt.ConfigurationError{
+			Component: "PublishConfig",
+			Err:       fmt.Errorf("follow up request concurrency must be greater than zero"),
+		}
+	}
+
 	// A region publish needs both a keystore to enumerate keys and a way to build their records
 	if cfg.Keystore != nil && cfg.RecordSource != nil {
 		if cfg.RegionReplication < 1 {
@@ -203,6 +236,9 @@ func DefaultPublishConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 		Tracer:                        coordt.NoopTracer(),
 		Meter:                         coordt.NoopMeter(),
 		QueueCapacity:                 1024, // MAGIC
+		PoolConcurrency:               3,    // MAGIC
+		OptimisticRequestConcurrency:  3,    // MAGIC
+		FollowUpRequestConcurrency:    3,    // MAGIC
 		OptimisticIndividualCertainty: 0.9,  // MAGIC
 		OptimisticSetStrictness:       0.1,  // MAGIC
 		RegionMaxInFlight:             16,   // MAGIC
