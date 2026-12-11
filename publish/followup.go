@@ -190,9 +190,10 @@ func NewFollowUp[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, 
 // the record and emits that instruction, falling back to reporting that it is waiting or that
 // it has finished.
 func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev PublishEvent) (out PublishState) {
-	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 
@@ -310,9 +311,10 @@ func (f *FollowUp[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publi
 }
 
 func (f *FollowUp[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) (out PublishState, term bool) {
-	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.advanceQuery", trace.WithAttributes(coordt.AttrInEvent(qev)))
+	ctx, span := f.cfg.Tracer.Start(ctx, "FollowUp.advanceQuery")
+	coordt.SetInEvent(span, qev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

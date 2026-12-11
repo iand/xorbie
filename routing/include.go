@@ -190,10 +190,11 @@ func NewInclude[K kad.Key[K], N kad.NodeID[K]](rt kad.RoutingTable[K, N], cfg *I
 
 // Advance advances the state of the include state machine by attempting to advance its query if running.
 func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeEvent) (out IncludeState) {
-	ctx, span := in.cfg.Tracer.Start(ctx, "Include.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := in.cfg.Tracer.Start(ctx, "Include.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		in.candidateCount.Store(int64(in.candidates.Len()))
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

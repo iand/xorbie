@@ -343,10 +343,11 @@ func oldestRegionAge(regions []prefix.Region, now time.Time) int64 {
 // Advance advances the state of the survey, starting a survey for the next due region when none is
 // running and otherwise advancing the running coverage query.
 func (s *Survey[K, N]) Advance(ctx context.Context, now time.Time, ev SurveyEvent) (out SurveyState) {
-	ctx, span := s.cfg.Tracer.Start(ctx, "Survey.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := s.cfg.Tracer.Start(ctx, "Survey.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		s.running.Store(s.qry != nil)
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 
@@ -467,7 +468,9 @@ func (s *Survey[K, N]) advanceQuery(ctx context.Context, now time.Time, qev quer
 			Stats:      st.Stats,
 		}
 	case *query.StateQueryFinished[K, N]:
-		span.SetAttributes(attribute.String("out_state", "StateSurveyFinished"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateSurveyFinished"))
+		}
 		s.counterCompleted.Add(ctx, 1)
 		s.histogramPopulation.Record(ctx, int64(len(st.ClosestNodes)))
 		s.clearQuery()
@@ -479,7 +482,9 @@ func (s *Survey[K, N]) advanceQuery(ctx context.Context, now time.Time, qev quer
 			Stats:  st.Stats,
 		}
 	case *query.StateQueryTimeout:
-		span.SetAttributes(attribute.String("out_state", "StateSurveyTimeout"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateSurveyTimeout"))
+		}
 		s.counterTimeout.Add(ctx, 1)
 		s.clearQuery()
 		return &StateSurveyTimeout{Prefix: region, Stats: st.Stats}

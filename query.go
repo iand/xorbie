@@ -484,9 +484,10 @@ func (p *QueryBehaviour[K, N, M]) updateReadyStatus(performed bool) {
 // there is work to be performed. Also notifies waiters of query completion or
 // progress.
 func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time, ev query.PoolEvent) (out BehaviourEvent, term bool) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.advancePool")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

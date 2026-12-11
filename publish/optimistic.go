@@ -305,9 +305,10 @@ func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N
 // when the walk has nothing to ask for does the state machine look for a node still to be asked to
 // store the record, falling back to reporting that it is waiting or that it has finished.
 func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev PublishEvent) (out PublishState) {
-	ctx, span := o.tracer.Start(ctx, "Optimistic.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := o.tracer.Start(ctx, "Optimistic.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 
@@ -437,9 +438,10 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 }
 
 func (o *Optimistic[K, N, M]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) (out PublishState, term bool) {
-	ctx, span := o.tracer.Start(ctx, "Optimistic.advanceQuery", trace.WithAttributes(coordt.AttrInEvent(qev)))
+	ctx, span := o.tracer.Start(ctx, "Optimistic.advanceQuery")
+	coordt.SetInEvent(span, qev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

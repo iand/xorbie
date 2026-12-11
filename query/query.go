@@ -292,7 +292,8 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 }
 
 func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEvent) (out QueryState) {
-	_, span := q.cfg.Tracer.Start(ctx, "Query.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	_, span := q.cfg.Tracer.Start(ctx, "Query.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		switch out.(type) {
 		case *StateQueryWaitingAtCapacity, *StateQueryWaitingWithCapacity:
@@ -300,7 +301,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 		default:
 			q.waiting = false
 		}
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

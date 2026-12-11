@@ -178,15 +178,18 @@ func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](activityID
 
 // Advance advances the state of the [Static] [Publish] state machine.
 func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev PublishEvent) (out PublishState) {
-	_, span := f.cfg.Tracer.Start(ctx, "Static.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	_, span := f.cfg.Tracer.Start(ctx, "Static.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(
-			coordt.AttrOutEvent(out),
-			attribute.Int("todo", len(f.stores)-f.waiting-f.success-f.failed),
-			attribute.Int("waiting", f.waiting),
-			attribute.Int("success", f.success),
-			attribute.Int("failed", f.failed),
-		)
+		if span.IsRecording() {
+			span.SetAttributes(
+				coordt.AttrOutEvent(out),
+				attribute.Int("todo", len(f.stores)-f.waiting-f.success-f.failed),
+				attribute.Int("waiting", f.waiting),
+				attribute.Int("success", f.success),
+				attribute.Int("failed", f.failed),
+			)
+		}
 		span.End()
 	}()
 
@@ -197,7 +200,9 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 
 	switch ev := ev.(type) {
 	case *EventPublishStart[K, N]:
-		span.SetAttributes(attribute.Int("nodes", len(f.nodes)), attribute.Int("quorum", f.quorum))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.Int("nodes", len(f.nodes)), attribute.Int("quorum", f.quorum))
+		}
 		f.start()
 	case *EventPublishStop:
 		return f.fail(ErrPublishStopped)

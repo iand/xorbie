@@ -287,10 +287,11 @@ func NewBootstrap[K kad.Key[K], N kad.NodeID[K]](self N, rt kad.RoutingTable[K, 
 
 // Advance advances the state of the bootstrap by attempting to advance its query if running.
 func (b *Bootstrap[K, N]) Advance(ctx context.Context, now time.Time, ev BootstrapEvent) (out BootstrapState) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "Bootstrap.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := b.cfg.Tracer.Start(ctx, "Bootstrap.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		b.running.Store(b.qry != nil) // record whether the bootstrap is still running for metrics
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 
@@ -390,7 +391,9 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 	switch st := state.(type) {
 	case *query.StateQueryFindCloser[K, N]:
 		b.counterFindSent.Add(ctx, 1)
-		span.SetAttributes(attribute.String("out_state", "StateQueryFindCloser"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateQueryFindCloser"))
+		}
 		return &StateBootstrapFindCloser[K, N]{
 			ActivityID: st.ActivityID,
 			Stats:      st.Stats,
@@ -399,7 +402,9 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 			Deadline:   st.Deadline,
 		}
 	case *query.StateQueryFinished[K, N]:
-		span.SetAttributes(attribute.String("out_state", "StateBootstrapFinished"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateBootstrapFinished"))
+		}
 		b.histogramDuration.Record(ctx, st.Stats.End.Sub(st.Stats.Start).Seconds())
 		b.qry = nil
 		b.lastCheck = time.Time{}
@@ -411,20 +416,26 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 	case *query.StateQueryTimeout:
 		b.counterFindFailed.Add(ctx, 1)
 		b.counterFailed.Add(ctx, 1)
-		span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
+		}
 		b.qry = nil
 		b.lastCheck = time.Time{}
 		return &StateBootstrapTimeout{
 			Stats: st.Stats,
 		}
 	case *query.StateQueryWaitingAtCapacity:
-		span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
+		}
 		return &StateBootstrapWaiting{
 			Stats:   st.Stats,
 			NextDue: earlier(st.NextDue, st.Deadline),
 		}
 	case *query.StateQueryWaitingWithCapacity:
-		span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateBootstrapWaiting"))
+		}
 		return &StateBootstrapWaiting{
 			Stats:   st.Stats,
 			NextDue: earlier(st.NextDue, st.Deadline),

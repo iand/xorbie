@@ -681,7 +681,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 
 	switch ev := pev.Event.(type) {
 	case *EventStartBootstrap[K, N]:
-		span.SetAttributes(attribute.String("event", "EventStartBootstrap"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventStartBootstrap"))
+		}
 		cmd := &routing.EventBootstrapStart[K, N]{
 			KnownClosestNodes: ev.SeedNodes,
 		}
@@ -689,7 +691,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		return r.advanceBootstrap(ctx, now, cmd)
 
 	case *EventAddNodes[K, N]:
-		span.SetAttributes(attribute.String("event", "EventAddNodes"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventAddNodes"))
+		}
 		for _, id := range ev.NodeIDs {
 			if key.Equal(id.Key(), r.selfKey) {
 				continue
@@ -949,7 +953,9 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 	istate := r.include.Advance(ctx, now, ev)
 	switch st := istate.(type) {
 	case *routing.StateIncludeConnectivityCheck[K, N]:
-		span.SetAttributes(attribute.String("out_event", "EventOutboundGetCloserNodes"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_event", "EventOutboundGetCloserNodes"))
+		}
 		// include wants to send a find node message to a node
 		r.cfg.Logger.Debug("starting connectivity check", logAttrActivityID(routing.IncludeActivityID), logAttrNodeID(st.NodeID))
 		return &EventOutboundGetCloserNodes[K, N]{
@@ -970,7 +976,9 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 		}
 
 		// return the event to notify outwards too
-		span.SetAttributes(attribute.String("out_event", "EventRoutingUpdated"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_event", "EventRoutingUpdated"))
+		}
 		r.cfg.Logger.Debug("node added to routing table", logAttrNodeID(st.NodeID))
 		return &EventRoutingUpdated[K, N]{
 			NodeID: st.NodeID,

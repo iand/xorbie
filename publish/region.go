@@ -170,14 +170,17 @@ func (rp *Region[K, N, M]) Handles(childID coordt.ActivityID) bool {
 
 // Advance advances the state of the publish state machine.
 func (rp *Region[K, N, M]) Advance(ctx context.Context, now time.Time, ev RegionEvent) (out RegionState) {
-	ctx, span := rp.cfg.Tracer.Start(ctx, "RegionPublish.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := rp.cfg.Tracer.Start(ctx, "RegionPublish.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(
-			coordt.AttrOutEvent(out),
-			attribute.Int("cursor", rp.cursor),
-			attribute.Int("keys", len(rp.keys)),
-			attribute.Int("completed", rp.completed),
-		)
+		if span.IsRecording() {
+			span.SetAttributes(
+				coordt.AttrOutEvent(out),
+				attribute.Int("cursor", rp.cursor),
+				attribute.Int("keys", len(rp.keys)),
+				attribute.Int("completed", rp.completed),
+			)
+		}
 		span.End()
 	}()
 

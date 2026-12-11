@@ -242,10 +242,11 @@ func NewExplore[K kad.Key[K], N kad.NodeID[K]](self N, rt RoutingTableCpl[K, N],
 
 // Advance advances the state of the explore by attempting to advance its query if running.
 func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEvent) (out ExploreState) {
-	ctx, span := e.cfg.Tracer.Start(ctx, "Explore.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := e.cfg.Tracer.Start(ctx, "Explore.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		e.running.Store(e.qry != nil)
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 
@@ -336,7 +337,9 @@ func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev que
 			Deadline:   st.Deadline,
 		}
 	case *query.StateQueryFinished[K, N]:
-		span.SetAttributes(attribute.String("out_state", "StateExploreFinished"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateExploreFinished"))
+		}
 		e.clearQuery()
 		return &StateExploreQueryFinished[K, N]{
 			Cpl:          e.qryCpl,
@@ -346,21 +349,27 @@ func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev que
 		}
 	case *query.StateQueryTimeout:
 		e.counterFindFailed.Add(ctx, 1, metric.WithAttributeSet(e.cplAttributeSet.Load().(attribute.Set)))
-		span.SetAttributes(attribute.String("out_state", "StateExploreTimeout"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateExploreTimeout"))
+		}
 		e.clearQuery()
 		return &StateExploreQueryTimeout{
 			Cpl:   e.qryCpl,
 			Stats: st.Stats,
 		}
 	case *query.StateQueryWaitingAtCapacity:
-		span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
+		}
 		return &StateExploreWaiting{
 			Cpl:     e.qryCpl,
 			Stats:   st.Stats,
 			NextDue: earlier(st.NextDue, st.Deadline),
 		}
 	case *query.StateQueryWaitingWithCapacity:
-		span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("out_state", "StateExploreWaiting"))
+		}
 		return &StateExploreWaiting{
 			Cpl:     e.qryCpl,
 			Stats:   st.Stats,

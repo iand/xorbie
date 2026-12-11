@@ -731,9 +731,10 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 }
 
 func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time, ev publish.PoolEvent) (out BehaviourEvent, term bool) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advancePool", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advancePool")
+	coordt.SetInEvent(span, ev)
 	defer func() {
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

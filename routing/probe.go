@@ -197,11 +197,12 @@ func NewProbe[K kad.Key[K], N kad.NodeID[K]](rt RoutingTableCpl[K, N], cfg *Prob
 
 // Advance advances the state of the probe state machine by attempting to advance its query if running.
 func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent) (out ProbeState) {
-	_, span := p.cfg.Tracer.Start(ctx, "Probe.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	_, span := p.cfg.Tracer.Start(ctx, "Probe.Advance")
+	coordt.SetInEvent(span, ev)
 	defer func() {
 		// update the pending count so gauge can read it asynchronously
 		p.pendingCount.Store(int64(p.nvl.pendingCount()))
-		span.SetAttributes(coordt.AttrOutEvent(out))
+		coordt.SetOutEvent(span, out)
 		span.End()
 	}()
 

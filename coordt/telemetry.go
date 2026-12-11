@@ -26,6 +26,20 @@ func AttrOutEvent(t any) attribute.KeyValue {
 	return attribute.String(AttrKeyOutEvent, typeName(t))
 }
 
+// SetInEvent records the type of the event supplied to a state machine on span when span is recording.
+func SetInEvent(span trace.Span, ev any) {
+	if span.IsRecording() {
+		span.SetAttributes(AttrInEvent(ev))
+	}
+}
+
+// SetOutEvent records the type of the event returned by a state machine on span when span is recording.
+func SetOutEvent(span trace.Span, ev any) {
+	if span.IsRecording() {
+		span.SetAttributes(AttrOutEvent(ev))
+	}
+}
+
 func typeName(t any) string {
 	if t == nil {
 		return "<nil>"

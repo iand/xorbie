@@ -428,7 +428,10 @@ func (c *Coordinator[K, N, M]) eventLoop(ctx context.Context) {
 }
 
 func (c *Coordinator[K, N, M]) dispatchEvent(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.dispatchEvent", trace.WithAttributes(attribute.String("event_type", fmt.Sprintf("%T", ev))))
+	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.dispatchEvent")
+	if span.IsRecording() {
+		span.SetAttributes(attribute.String("event_type", fmt.Sprintf("%T", ev)))
+	}
 	defer span.End()
 
 	switch ev := ev.(type) {
