@@ -1,6 +1,7 @@
 package prefix
 
 import (
+	"math/rand/v2"
 	"sync"
 	"testing"
 	"time"
@@ -199,6 +200,136 @@ func TestObserveMergesSurveyedSiblings(t *testing.T) {
 	require.Equal(t, 0, merged.Population)
 	// the merged region keeps the earlier (staler) freshness
 	require.Equal(t, epoch, merged.LastSurveyed)
+}
+
+// TestObserveMergeCascadesToRoot checks that a merge whose result can merge with its own sibling
+// keeps merging, and that every region the cascade removed is reported.
+func TestObserveMergeCascadesToRoot(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.InitialPrefixLen = 2
+	cfg.MinPopulation = 1
+	cfg.MaxPopulation = 3
+	tbl := newTinyTable(t, cfg)
+
+	tbl.Observe(bitstr.Key("00"), nil, epoch)
+	tbl.Observe(bitstr.Key("01"), nil, epoch)
+	tbl.Observe(bitstr.Key("10"), nil, epoch)
+
+	// "11" merges with "10" into "1", which then merges with "0" into the root
+	removed, added := tbl.Observe(bitstr.Key("11"), nil, epoch)
+	require.Equal(t, []bitstr.Key{"0", "10", "11"}, removed)
+	require.Equal(t, []bitstr.Key{""}, added)
+
+	regions := tbl.Regions()
+	require.Len(t, regions, 1)
+	require.Equal(t, bitstr.Key(""), regions[0].Prefix)
+}
+
+// TestObserveStalePrefix checks that observing a prefix that no longer names a region, because it
+// was merged away or has since split, leaves the table unchanged and reports nothing.
+func TestObserveStalePrefix(t *testing.T) {
+	testCases := []struct {
+		name   string
+		prefix bitstr.Key
+	}{
+		{name: "merged away", prefix: "000"},
+		{name: "split", prefix: ""},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.InitialPrefixLen = 2
+			cfg.MinPopulation = 1
+			cfg.MaxPopulation = 3
+			tbl := newTinyTable(t, cfg)
+			before := tbl.Regions()
+
+			removed, added := tbl.Observe(tc.prefix, []tiny.Key{tiny.Key(0)}, epoch)
+			require.Empty(t, removed)
+			require.Empty(t, added)
+			require.Equal(t, before, tbl.Regions())
+		})
+	}
+}
+
+// TestObserveMatchesRegionDiff checks, over random sequences of observations, that Observe
+// reports exactly the regions that differ between the region lists before and after it, in the
+// order the region lists hold them.
+func TestObserveMatchesRegionDiff(t *testing.T) {
+	for seed := range uint64(50) {
+		rng := rand.New(rand.NewPCG(seed, 11))
+		cfg := DefaultConfig()
+		cfg.InitialPrefixLen = rng.IntN(5)
+		cfg.MinPopulation = 1
+		cfg.MaxPopulation = 3
+		tbl := newTinyTable(t, cfg)
+
+		for step := range 300 {
+			before := tbl.Regions()
+			var prefix bitstr.Key
+			if rng.IntN(5) == 0 {
+				prefix = randomPrefix(rng, rng.IntN(6))
+			} else {
+				prefix = before[rng.IntN(len(before))].Prefix
+			}
+			members := make([]tiny.Key, rng.IntN(7))
+			for i := range members {
+				members[i] = randomKeyIn(rng, prefix)
+			}
+
+			removed, added := tbl.Observe(prefix, members, epoch.Add(time.Duration(step)*time.Minute))
+			wantRemoved, wantAdded := regionDiff(before, tbl.Regions())
+			require.Equal(t, wantRemoved, removed, "seed %d step %d prefix %q removed", seed, step, prefix)
+			require.Equal(t, wantAdded, added, "seed %d step %d prefix %q added", seed, step, prefix)
+		}
+	}
+}
+
+// regionDiff returns the prefixes of the regions in old but not next, and in next but not old,
+// each in the order of its list. It returns nil for an empty difference.
+func regionDiff(old, next []Region) (removed, added []bitstr.Key) {
+	oldSet := make(map[bitstr.Key]bool, len(old))
+	for _, r := range old {
+		oldSet[r.Prefix] = true
+	}
+	nextSet := make(map[bitstr.Key]bool, len(next))
+	for _, r := range next {
+		nextSet[r.Prefix] = true
+	}
+	for _, r := range old {
+		if !nextSet[r.Prefix] {
+			removed = append(removed, r.Prefix)
+		}
+	}
+	for _, r := range next {
+		if !oldSet[r.Prefix] {
+			added = append(added, r.Prefix)
+		}
+	}
+	return removed, added
+}
+
+// randomPrefix returns a random prefix of length n.
+func randomPrefix(rng *rand.Rand, n int) bitstr.Key {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = bitByte(rng.UintN(2))
+	}
+	return bitstr.Key(b)
+}
+
+// randomKeyIn returns a random tiny key that carries prefix.
+func randomKeyIn(rng *rand.Rand, prefix bitstr.Key) tiny.Key {
+	k := uint8(rng.UintN(256))
+	for i := range len(prefix) {
+		mask := uint8(1) << (7 - i)
+		if prefix.Bit(i) == 1 {
+			k |= mask
+		} else {
+			k &^= mask
+		}
+	}
+	return tiny.Key(k)
 }
 
 // TestRegionsTileTheKeyspace checks that after splits every key still maps to exactly one region

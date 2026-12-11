@@ -180,7 +180,7 @@ func (t *Table[K]) Observe(prefix bitstr.Key, members []K, now time.Time) (remov
 		return nil, nil
 	}
 	t.root.Store(next)
-	return diffPrefixes(leafPrefixes(old), leafPrefixes(next))
+	return diffTries(old, next, "", nil, nil)
 }
 
 // observeNode returns a new version of the subtree rooted at n with the observation applied at
@@ -256,43 +256,36 @@ func (t *Table[K]) sparseSurveyedLeaf(n *node) *regionData {
 	return n.region
 }
 
-// leafPrefixes returns the prefix of every leaf in the trie rooted at n.
-func leafPrefixes(n *node) []bitstr.Key {
-	var out []bitstr.Key
-	var walk func(n *node, prefix string)
-	walk = func(n *node, prefix string) {
-		if n.region != nil {
-			out = append(out, bitstr.Key(prefix))
-			return
+// diffTries appends to removed the prefixes of the leaves of old that are not leaves of next, and
+// to added the reverse, for two tries rooted at prefix. Subtrees the two tries share are skipped,
+// so the cost follows the path a mutation rebuilt and the leaves it changed.
+func diffTries(old, next *node, prefix string, removed, added []bitstr.Key) ([]bitstr.Key, []bitstr.Key) {
+	switch {
+	case old == next:
+		return removed, added
+	case old.region != nil && next.region != nil:
+		return removed, added
+	case old.region == nil && next.region == nil:
+		for b, oldChild := range old.children {
+			if oldChild == next.children[b] {
+				continue
+			}
+			removed, added = diffTries(oldChild, next.children[b], prefix+string(bitByte(uint(b))), removed, added)
 		}
-		walk(n.children[0], prefix+"0")
-		walk(n.children[1], prefix+"1")
+		return removed, added
+	default:
+		return appendLeafPrefixes(removed, old, prefix), appendLeafPrefixes(added, next, prefix)
 	}
-	walk(n, "")
-	return out
 }
 
-// diffPrefixes returns the prefixes in old but not new, and in new but not old.
-func diffPrefixes(old, next []bitstr.Key) (removed, added []bitstr.Key) {
-	oldSet := make(map[bitstr.Key]bool, len(old))
-	for _, p := range old {
-		oldSet[p] = true
+// appendLeafPrefixes appends the prefix of every leaf in the trie rooted at n, whose own prefix
+// is prefix, to out.
+func appendLeafPrefixes(out []bitstr.Key, n *node, prefix string) []bitstr.Key {
+	if n.region != nil {
+		return append(out, bitstr.Key(prefix))
 	}
-	nextSet := make(map[bitstr.Key]bool, len(next))
-	for _, p := range next {
-		nextSet[p] = true
-	}
-	for _, p := range old {
-		if !nextSet[p] {
-			removed = append(removed, p)
-		}
-	}
-	for _, p := range next {
-		if !oldSet[p] {
-			added = append(added, p)
-		}
-	}
-	return removed, added
+	out = appendLeafPrefixes(out, n.children[0], prefix+"0")
+	return appendLeafPrefixes(out, n.children[1], prefix+"1")
 }
 
 func regionOf(n *node, prefix string) Region {
