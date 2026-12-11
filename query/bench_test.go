@@ -249,13 +249,13 @@ func BenchmarkIter(b *testing.B) {
 					fill()
 				}
 			})
-			b.Run(fmt.Sprintf("iter=%s/op=each/nodes=%d", kind.name, n), func(b *testing.B) {
-				ctx := context.Background()
+			b.Run(fmt.Sprintf("iter=%s/op=all/nodes=%d", kind.name, n), func(b *testing.B) {
 				iter := fill()
 				b.ReportAllocs()
 				b.ResetTimer()
 				for range b.N {
-					iter.Each(ctx, func(context.Context, *NodeStatus[kadtest.Key32, benchNode]) bool { return false })
+					for range iter.All() {
+					}
 				}
 			})
 			b.Run(fmt.Sprintf("iter=%s/op=find/nodes=%d", kind.name, n), func(b *testing.B) {

@@ -1,10 +1,8 @@
 package query
 
 import (
-	"context"
 	"testing"
 
-	"github.com/ipfs/go-libdht/kad/key"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iand/xorbie/internal/tiny"
@@ -15,64 +13,64 @@ var (
 	_ NodeIter[tiny.Key, tiny.Node] = (*SequentialIter[tiny.Key, tiny.Node])(nil)
 )
 
-func TestClosestNodesIter(t *testing.T) {
+// TestNodeIterAll checks the order in which each iterator yields its nodes, and that it stops
+// yielding when the loop over it ends early.
+func TestNodeIterAll(t *testing.T) {
 	target := tiny.Key(0b00000001)
-	a := tiny.NewNode(0b00000100) // 4
-	b := tiny.NewNode(0b00001000) // 8
-	c := tiny.NewNode(0b00010000) // 16
-	d := tiny.NewNode(0b00100000) // 32
+	a := tiny.NewNode(0b00000100) // 4, distance 5
+	b := tiny.NewNode(0b00001000) // 8, distance 9
+	c := tiny.NewNode(0b00010000) // 16, distance 17
+	d := tiny.NewNode(0b00100000) // 32, distance 33
 
-	// ensure the order of the known nodes
-	require.True(t, target.Xor(a.Key()).Compare(target.Xor(b.Key())) == -1)
-	require.True(t, target.Xor(b.Key()).Compare(target.Xor(c.Key())) == -1)
-	require.True(t, target.Xor(c.Key()).Compare(target.Xor(d.Key())) == -1)
+	kinds := []struct {
+		name  string
+		new   func() NodeIter[tiny.Key, tiny.Node]
+		order []tiny.Node // the order expected when nodes are added as b, d, a, c
+	}{
+		{
+			name:  "closest",
+			new:   func() NodeIter[tiny.Key, tiny.Node] { return NewClosestNodesIter[tiny.Key, tiny.Node](target) },
+			order: []tiny.Node{a, b, c, d},
+		},
+		{
+			name:  "sequential",
+			new:   func() NodeIter[tiny.Key, tiny.Node] { return NewSequentialIter[tiny.Key, tiny.Node]() },
+			order: []tiny.Node{b, d, a, c},
+		},
+	}
 
-	iter := NewClosestNodesIter[tiny.Key, tiny.Node](target)
+	limits := []struct {
+		name  string
+		limit int // the number of nodes after which the loop breaks, zero to run to the end
+		want  int // the number of nodes the loop sees
+	}{
+		{name: "all", limit: 0, want: 4},
+		{name: "break after first", limit: 1, want: 1},
+		{name: "break after three", limit: 3, want: 3},
+	}
 
-	// add nodes in "random order"
+	for _, kind := range kinds {
+		t.Run(kind.name+"/empty", func(t *testing.T) {
+			for range kind.new().All() {
+				t.Fatal("empty iterator yielded a node")
+			}
+		})
+		for _, lc := range limits {
+			t.Run(kind.name+"/"+lc.name, func(t *testing.T) {
+				iter := kind.new()
+				for _, n := range []tiny.Node{b, d, a, c} {
+					iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: n})
+				}
 
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: b})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: d})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: a})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: c})
-
-	// Each should iterate in order of distance from target
-
-	distances := make([]tiny.Key, 0, 4)
-	iter.Each(context.Background(), func(ctx context.Context, ns *NodeStatus[tiny.Key, tiny.Node]) bool {
-		distances = append(distances, target.Xor(ns.NodeID.Key()))
-		return false
-	})
-
-	require.True(t, key.IsSorted(distances))
-}
-
-func TestSequentialIter(t *testing.T) {
-	a := tiny.NewNode(0b00000100) // 4
-	b := tiny.NewNode(0b00001000) // 8
-	c := tiny.NewNode(0b00010000) // 16
-	d := tiny.NewNode(0b00100000) // 32
-
-	iter := NewSequentialIter[tiny.Key, tiny.Node]()
-
-	// add nodes in "random order"
-
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: b})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: d})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: a})
-	iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: c})
-
-	// Each should iterate in order the nodes were added to the iiterator
-
-	order := make([]tiny.Key, 0, 4)
-	iter.Each(context.Background(), func(ctx context.Context, ns *NodeStatus[tiny.Key, tiny.Node]) bool {
-		order = append(order, ns.NodeID.Key())
-		return false
-	})
-
-	require.Equal(t, 4, len(order))
-	require.True(t, key.Equal(order[0], b.Key()))
-	require.True(t, key.Equal(order[1], d.Key()))
-	require.True(t, key.Equal(order[2], a.Key()))
-	require.True(t, key.Equal(order[3], c.Key()))
+				var got []tiny.Node
+				for ns := range iter.All() {
+					got = append(got, ns.NodeID)
+					if len(got) == lc.limit {
+						break
+					}
+				}
+				require.Equal(t, kind.order[:lc.want], got)
+			})
+		}
+	}
 }

@@ -1,7 +1,7 @@
 package query
 
 import (
-	"context"
+	"iter"
 
 	"github.com/ipfs/go-libdht/kad"
 	"github.com/ipfs/go-libdht/kad/key"
@@ -16,9 +16,8 @@ type NodeIter[K kad.Key[K], N kad.NodeID[K]] interface {
 	// Find returns the node information corresponding to the given Kademlia key
 	Find(K) (*NodeStatus[K, N], bool)
 
-	// Each applies fn to each entry in the iterator in order. Each stops and returns true if fn returns true.
-	// Otherwise, Each returns false when there are no further entries.
-	Each(ctx context.Context, fn func(context.Context, *NodeStatus[K, N]) bool) bool
+	// All returns an iterator over the node information held, in the order of the strategy.
+	All() iter.Seq[*NodeStatus[K, N]]
 }
 
 // A ClosestNodesIter iterates nodes in order of ascending distance from a key.
@@ -38,26 +37,25 @@ func NewClosestNodesIter[K kad.Key[K], N kad.NodeID[K]](target K) *ClosestNodesI
 	}
 }
 
-func (iter *ClosestNodesIter[K, N]) Add(ni *NodeStatus[K, N]) {
-	iter.nodes.Add(ni.NodeID.Key(), ni)
+func (ci *ClosestNodesIter[K, N]) Add(ni *NodeStatus[K, N]) {
+	ci.nodes.Add(ni.NodeID.Key(), ni)
 }
 
-func (iter *ClosestNodesIter[K, N]) Find(k K) (*NodeStatus[K, N], bool) {
-	found, ni := trie.Find(iter.nodes, k)
+func (ci *ClosestNodesIter[K, N]) Find(k K) (*NodeStatus[K, N], bool) {
+	found, ni := trie.Find(ci.nodes, k)
 	return ni, found
 }
 
-func (iter *ClosestNodesIter[K, N]) Each(ctx context.Context, fn func(context.Context, *NodeStatus[K, N]) bool) bool {
-	// get all the nodes in order of distance from the target
-	// TODO: turn this into a walk or iterator on trie.Trie
-	entries := trie.Closest(iter.nodes, iter.target, iter.nodes.Size())
-	for _, e := range entries {
-		ni := e.Data
-		if fn(ctx, ni) {
-			return true
+// All returns an iterator over the node information held, in order of increasing distance from
+// the target.
+func (ci *ClosestNodesIter[K, N]) All() iter.Seq[*NodeStatus[K, N]] {
+	return func(yield func(*NodeStatus[K, N]) bool) {
+		for _, e := range trie.Closest(ci.nodes, ci.target, ci.nodes.Size()) {
+			if !yield(e.Data) {
+				return
+			}
 		}
 	}
-	return false
 }
 
 // A SequentialIter iterates nodes in the order they were added to the iterator.
@@ -73,27 +71,29 @@ func NewSequentialIter[K kad.Key[K], N kad.NodeID[K]]() *SequentialIter[K, N] {
 	}
 }
 
-func (iter *SequentialIter[K, N]) Add(ni *NodeStatus[K, N]) {
-	iter.nodes = append(iter.nodes, ni)
+func (si *SequentialIter[K, N]) Add(ni *NodeStatus[K, N]) {
+	si.nodes = append(si.nodes, ni)
 }
 
 // Find returns the node information corresponding to the given Kademlia key. It uses a linear
 // search which makes it unsuitable for large numbers of entries.
-func (iter *SequentialIter[K, N]) Find(k K) (*NodeStatus[K, N], bool) {
-	for i := range iter.nodes {
-		if key.Equal(k, iter.nodes[i].NodeID.Key()) {
-			return iter.nodes[i], true
+func (si *SequentialIter[K, N]) Find(k K) (*NodeStatus[K, N], bool) {
+	for i := range si.nodes {
+		if key.Equal(k, si.nodes[i].NodeID.Key()) {
+			return si.nodes[i], true
 		}
 	}
 
 	return nil, false
 }
 
-func (iter *SequentialIter[K, N]) Each(ctx context.Context, fn func(context.Context, *NodeStatus[K, N]) bool) bool {
-	for _, ns := range iter.nodes {
-		if fn(ctx, ns) {
-			return true
+// All returns an iterator over the node information held, in the order it was added.
+func (si *SequentialIter[K, N]) All() iter.Seq[*NodeStatus[K, N]] {
+	return func(yield func(*NodeStatus[K, N]) bool) {
+		for _, ns := range si.nodes {
+			if !yield(ns) {
+				return
+			}
 		}
 	}
-	return false
 }

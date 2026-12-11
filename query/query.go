@@ -291,7 +291,7 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 }
 
 func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEvent) (out QueryState) {
-	ctx, span := q.cfg.Tracer.Start(ctx, "Query.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
+	_, span := q.cfg.Tracer.Start(ctx, "Query.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		switch out.(type) {
 		case *StateQueryWaitingAtCapacity, *StateQueryWaitingWithCapacity:
@@ -312,7 +312,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	switch tev := ev.(type) {
 	case *EventQueryCancel:
-		q.markFinished(ctx, now)
+		q.markFinished(now)
 		q.cancelled = true
 		return q.finishedState()
 	case *EventQueryNodeResponse[K, N]:
@@ -328,7 +328,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	}
 
 	if !q.deadline.IsZero() && now.After(q.deadline) {
-		q.markFinished(ctx, now)
+		q.markFinished(now)
 		q.timedOut = true
 		return q.timeoutState()
 	}
@@ -347,17 +347,15 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 		return q.paused || q.inFlight >= q.cfg.Concurrency
 	}
 
-	// get all the nodes in order of distance from the target
-	// TODO: turn this into a walk or iterator on trie.Trie
-
 	var returnState QueryState
 
 	// atCapacityWaiting records that the walk stopped because every request slot is
 	// in use. The resulting state is built after the walk so that the scan for the
-	// next deadline is not run inside iter.Each.
+	// next deadline is not run inside the walk.
 	atCapacityWaiting := false
 
-	q.iter.Each(ctx, func(ctx context.Context, ni *NodeStatus[K, N]) bool {
+walk:
+	for ni := range q.iter.All() {
 		switch st := ni.State.(type) {
 		case *StateNodeWaiting:
 			if now.After(st.Deadline) {
@@ -367,7 +365,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 				q.stats.Failure++
 			} else if atCapacity() {
 				atCapacityWaiting = true
-				return true
+				break walk
 			} else {
 				// The iterator is still waiting for a result from a node so can't be considered done
 				progressing = true
@@ -386,9 +384,9 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 			// If the iterator is not progressing then it doesn't expect any more nodes to be added to the list.
 			// If it has contacted at least NumResults nodes successfully then the iteration is done.
 			if !progressing && successes >= q.cfg.NumResults {
-				q.markFinished(ctx, now)
+				q.markFinished(now)
 				returnState = q.finishedState()
-				return true
+				break walk
 			}
 
 		case *StateNodeNotContacted:
@@ -397,9 +395,9 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 				// The walk has reached a node outside the region with everything closer
 				// resolved, so the region is exhausted, or empty if none was found within
 				// the walk-in bound. Report the region's members.
-				q.markFinished(ctx, now)
+				q.markFinished(now)
 				returnState = q.finishedState()
-				return true
+				break walk
 			}
 			if !atCapacity() {
 				deadline := now.Add(q.cfg.RequestTimeout)
@@ -428,12 +426,11 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 						Deadline:   deadline,
 					}
 				}
-				return true
+				break walk
 			}
 
 			atCapacityWaiting = true
-
-			return true
+			break walk
 		case *StateNodeUnresponsive:
 			// ignore
 		case *StateNodeFailed:
@@ -441,16 +438,14 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 		default:
 			panic(fmt.Sprintf("unexpected state: %T", ni.State))
 		}
-
-		return false
-	})
+	}
 
 	if returnState != nil {
 		return returnState
 	}
 
 	if atCapacityWaiting {
-		q.nextDue = q.earliestNodeDeadline(ctx)
+		q.nextDue = q.earliestNodeDeadline()
 		return &StateQueryWaitingAtCapacity{
 			ActivityID: q.id,
 			Stats:      q.stats,
@@ -461,7 +456,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	if q.inFlight > 0 {
 		// The iterator is still waiting for results and not at capacity
-		q.nextDue = q.earliestNodeDeadline(ctx)
+		q.nextDue = q.earliestNodeDeadline()
 		return &StateQueryWaitingWithCapacity{
 			ActivityID: q.id,
 			Stats:      q.stats,
@@ -472,7 +467,7 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 
 	// The iterator is finished because all available nodes have been contacted
 	// and the iterator is not waiting for any more results.
-	q.markFinished(ctx, now)
+	q.markFinished(now)
 	return q.finishedState()
 }
 
@@ -511,19 +506,18 @@ func (q *Query[K, N, M]) due(now time.Time) bool {
 // query is waiting on, or the zero time if it is waiting on none. That instant is
 // when advancing the query would next mark a node unresponsive, which is the only
 // way it can make progress without a response arriving.
-func (q *Query[K, N, M]) earliestNodeDeadline(ctx context.Context) time.Time {
+func (q *Query[K, N, M]) earliestNodeDeadline() time.Time {
 	var earliest time.Time
-	q.iter.Each(ctx, func(ctx context.Context, ni *NodeStatus[K, N]) bool {
+	for ni := range q.iter.All() {
 		st, ok := ni.State.(*StateNodeWaiting)
 		if ok && (earliest.IsZero() || st.Deadline.Before(earliest)) {
 			earliest = st.Deadline
 		}
-		return false
-	})
+	}
 	return earliest
 }
 
-func (q *Query[K, N, M]) markFinished(ctx context.Context, now time.Time) {
+func (q *Query[K, N, M]) markFinished(now time.Time) {
 	q.finished = true
 	q.nextDue = time.Time{}
 	if q.stats.End.IsZero() {
@@ -532,24 +526,23 @@ func (q *Query[K, N, M]) markFinished(ctx context.Context, now time.Time) {
 
 	q.targetNodes = make([]N, 0, q.cfg.NumResults)
 
-	q.iter.Each(ctx, func(ctx context.Context, ni *NodeStatus[K, N]) bool {
-		switch ni.State.(type) {
-		case *StateNodeSucceeded:
-			// A coverage query reports every succeeded node inside the region and is
-			// not capped at NumResults, so a region larger than NumResults is seen.
-			if q.coverage {
-				if q.inPrefix(ni.NodeID.Key()) {
-					q.targetNodes = append(q.targetNodes, ni.NodeID)
-				}
-				return false
-			}
-			q.targetNodes = append(q.targetNodes, ni.NodeID)
-			if len(q.targetNodes) >= q.cfg.NumResults {
-				return true
-			}
+	for ni := range q.iter.All() {
+		if _, ok := ni.State.(*StateNodeSucceeded); !ok {
+			continue
 		}
-		return false
-	})
+		// A coverage query reports every succeeded node inside the region and is
+		// not capped at NumResults, so a region larger than NumResults is seen.
+		if q.coverage {
+			if q.inPrefix(ni.NodeID.Key()) {
+				q.targetNodes = append(q.targetNodes, ni.NodeID)
+			}
+			continue
+		}
+		q.targetNodes = append(q.targetNodes, ni.NodeID)
+		if len(q.targetNodes) >= q.cfg.NumResults {
+			break
+		}
+	}
 }
 
 // onNodeResponse processes the result of a successful response received from a node.
