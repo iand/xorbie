@@ -64,6 +64,14 @@ func TestBootstrapConfigValidate(t *testing.T) {
 		cfg.RequestTimeout = -1
 		require.Error(t, cfg.Validate())
 	})
+
+	t.Run("population check interval not negative", func(t *testing.T) {
+		cfg := DefaultBootstrapConfig()
+		cfg.PopulationCheckInterval = 0
+		require.NoError(t, cfg.Validate())
+		cfg.PopulationCheckInterval = -1
+		require.Error(t, cfg.Validate())
+	})
 }
 
 func TestBootstrapStartsIdle(t *testing.T) {
@@ -594,6 +602,96 @@ func TestBootstrapWaitsRetryIntervalBeforeStartingAgain(t *testing.T) {
 
 	state = bs.Advance(ctx, now, &EventBootstrapPoll{})
 	require.IsType(t, &StateBootstrapFindCloser[tiny.Key, tiny.Node]{}, state)
+}
+
+// TestBootstrapPopulationCheckInterval checks that a bootstrap reuses the result of its last
+// population check until the check interval has passed, so a table that falls short of nodes
+// starts a bootstrap only at the first poll one interval after the last check.
+func TestBootstrapPopulationCheckInterval(t *testing.T) {
+	testCases := []struct {
+		name      string
+		interval  time.Duration
+		initial   int           // nodes in the table at the first poll
+		remove    int           // nodes removed after the first poll
+		after     time.Duration // time from the first poll to the second
+		wantStart bool          // whether the second poll starts a bootstrap
+	}{
+		{name: "emptied before interval", interval: time.Second, initial: 2, remove: 2, after: time.Second - 1, wantStart: false},
+		{name: "emptied at interval", interval: time.Second, initial: 2, remove: 2, after: time.Second, wantStart: true},
+		{name: "emptied after interval", interval: time.Second, initial: 2, remove: 2, after: 2 * time.Second, wantStart: true},
+		{name: "one short at interval", interval: time.Second, initial: 2, remove: 1, after: time.Second, wantStart: true},
+		{name: "unchanged at interval", interval: time.Second, initial: 2, remove: 0, after: time.Second, wantStart: false},
+		{name: "zero interval checks every poll", interval: 0, initial: 2, remove: 2, after: 0, wantStart: true},
+		{name: "above minimum loses one", interval: time.Second, initial: 3, remove: 1, after: time.Second, wantStart: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := epoch
+			cfg := DefaultBootstrapConfig()
+			cfg.MinimumPopulation = 2
+			cfg.PopulationCheckInterval = tc.interval
+
+			self := tiny.NewNode(0)
+			seed := tiny.NewNode(4)
+			rt := populatedRoutingTable(t, self, tc.initial)
+
+			bs, err := NewBootstrap(self, rt, []tiny.Node{seed}, cfg)
+			require.NoError(t, err)
+
+			state := bs.Advance(ctx, now, &EventBootstrapPoll{})
+			require.IsType(t, &StateBootstrapIdle{}, state)
+
+			for i := 1; i <= tc.remove; i++ {
+				require.True(t, rt.RemoveKey(tiny.Key(i)))
+			}
+
+			state = bs.Advance(ctx, now.Add(tc.after), &EventBootstrapPoll{})
+			if tc.wantStart {
+				require.IsType(t, &StateBootstrapFindCloser[tiny.Key, tiny.Node]{}, state)
+			} else {
+				require.IsType(t, &StateBootstrapIdle{}, state)
+				require.True(t, state.(*StateBootstrapIdle).NextDue.IsZero())
+			}
+		})
+	}
+}
+
+// TestBootstrapChecksPopulationAfterBootstrapEnds checks that a bootstrap discards the result
+// of the population check made before it ran, so a table filled while it ran is not reported
+// as short of nodes.
+func TestBootstrapChecksPopulationAfterBootstrapEnds(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+	cfg := DefaultBootstrapConfig()
+	cfg.MinimumPopulation = 2
+	cfg.PopulationCheckInterval = time.Hour
+
+	self := tiny.NewNode(0)
+	seed := tiny.NewNode(4)
+	rt := emptyRoutingTable(t, self)
+
+	bs, err := NewBootstrap(self, rt, []tiny.Node{seed}, cfg)
+	require.NoError(t, err)
+
+	state := bs.Advance(ctx, now, &EventBootstrapPoll{})
+	require.IsType(t, &StateBootstrapFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// the table fills while the bootstrap runs
+	require.True(t, rt.AddNode(tiny.NewNode(1)))
+	require.True(t, rt.AddNode(tiny.NewNode(2)))
+
+	state = bs.Advance(ctx, now, &EventBootstrapFindCloserFailure[tiny.Key, tiny.Node]{
+		NodeID: seed,
+		Error:  errors.New("failed"),
+	})
+	require.IsType(t, &StateBootstrapFinished[tiny.Key, tiny.Node]{}, state)
+
+	// a stale result would report the retry time as due
+	state = bs.Advance(ctx, now, &EventBootstrapPoll{})
+	require.IsType(t, &StateBootstrapIdle{}, state)
+	require.True(t, state.(*StateBootstrapIdle).NextDue.IsZero())
 }
 
 // TestBootstrapZeroMinimumPopulationDisablesAutomaticStart checks that a zero minimum

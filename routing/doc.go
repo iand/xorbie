@@ -24,7 +24,9 @@ local node's own key, since the nodes closest to that key are the node's natural
 neighbours, and adds what it finds. A bootstrap is started by
 [EventBootstrapStart], or automatically when the table falls below
 [BootstrapConfig.MinimumPopulation], with [BootstrapConfig.RetryInterval]
-between automatic attempts.
+between automatic attempts. The table's population is checked at most once per
+[BootstrapConfig.PopulationCheckInterval], so a fall below the minimum is
+noticed up to one interval late.
 
 [Include] vets a newly found node before it enters the table. A candidate
 arrives on [EventIncludeAddCandidate] and joins a bounded queue. The machine

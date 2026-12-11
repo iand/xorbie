@@ -62,6 +62,34 @@ func BenchmarkInclude(b *testing.B) {
 	}
 }
 
+// BenchmarkBootstrap measures a poll of an idle bootstrap whose routing table of 20, 200 and 2000
+// nodes holds at least its minimum population, which is the poll the routing behaviour makes on
+// every pass of the event loop. The clock is held still, so every poll after the first falls
+// within the population check interval.
+func BenchmarkBootstrap(b *testing.B) {
+	ctx := context.Background()
+	now := time.Now()
+	for _, n := range []int{20, 200, 2000} {
+		rng := rand.New(rand.NewPCG(11, uint64(n)))
+		nodes := benchNodes(rng, n)
+
+		b.Run(fmt.Sprintf("rt=%d", n), func(b *testing.B) {
+			self := kadtest.NewID(kadtest.Key32(0))
+			bs, err := NewBootstrap(self, benchTable(b, nodes), nodes[:1], DefaultBootstrapConfig())
+			if err != nil {
+				b.Fatalf("new bootstrap: %v", err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, ok := bs.Advance(ctx, now, &EventBootstrapPoll{}).(*StateBootstrapIdle); !ok {
+					b.Fatal("bootstrap did not stay idle")
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkProbe measures the probe state machine holding every node of a routing table of 20,
 // 200 and 2000 nodes. A check is the previous check succeeding and the next due node's check
 // starting; the clock runs fast enough that every node is always due. A notification is word from elsewhere, such as a query response,

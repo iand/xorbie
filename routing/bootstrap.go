@@ -38,6 +38,16 @@ type Bootstrap[K kad.Key[K], N kad.NodeID[K]] struct {
 	// rt is the routing table whose population determines when a bootstrap is needed
 	rt kad.RoutingTable[K, N]
 
+	// selfKey is the key of the local node
+	selfKey K
+
+	// lastCheck is the time the routing table population was last checked, or the zero time
+	// if it must be checked at the next opportunity
+	lastCheck time.Time
+
+	// lastLow records whether the routing table was short of nodes at the last check
+	lastLow bool
+
 	// seeds are the nodes a bootstrap starts from when it is not given any
 	seeds []N
 
@@ -92,6 +102,10 @@ type BootstrapConfig struct {
 	// RetryInterval is the minimum time to leave between bootstraps started because the
 	// routing table population is below MinimumPopulation.
 	RetryInterval time.Duration
+
+	// PopulationCheckInterval is the minimum time between two checks of the routing table
+	// population while no bootstrap is running. Zero checks it on every advance.
+	PopulationCheckInterval time.Duration
 
 	// Tracer is the tracer that should be used to trace execution.
 	Tracer trace.Tracer
@@ -151,6 +165,13 @@ func (cfg *BootstrapConfig) Validate() error {
 		}
 	}
 
+	if cfg.PopulationCheckInterval < 0 {
+		return &coordt.ConfigurationError{
+			Component: "BootstrapConfig",
+			Err:       fmt.Errorf("population check interval must not be negative"),
+		}
+	}
+
 	if cfg.NumResults < 1 {
 		return &coordt.ConfigurationError{
 			Component: "BootstrapConfig",
@@ -173,8 +194,9 @@ func DefaultBootstrapConfig() *BootstrapConfig {
 		RequestTimeout:     time.Minute,     // MAGIC
 		NumResults:         20,              // MAGIC
 
-		MinimumPopulation: 10,          // MAGIC
-		RetryInterval:     time.Minute, // MAGIC
+		MinimumPopulation:       10,          // MAGIC
+		RetryInterval:           time.Minute, // MAGIC
+		PopulationCheckInterval: time.Second, // MAGIC
 	}
 }
 
@@ -188,10 +210,11 @@ func NewBootstrap[K kad.Key[K], N kad.NodeID[K]](self N, rt kad.RoutingTable[K, 
 	}
 
 	b := &Bootstrap[K, N]{
-		self:  self,
-		rt:    rt,
-		seeds: seeds,
-		cfg:   *cfg,
+		self:    self,
+		rt:      rt,
+		selfKey: self.Key(),
+		seeds:   seeds,
+		cfg:     *cfg,
 	}
 
 	var err error
@@ -313,7 +336,7 @@ func (b *Bootstrap[K, N]) Advance(ctx context.Context, now time.Time, ev Bootstr
 	}
 
 	// nothing is running, so start a bootstrap if the routing table is short of nodes
-	if b.cfg.MinimumPopulation > 0 && len(b.seeds) > 0 && b.populationLow() {
+	if b.cfg.MinimumPopulation > 0 && len(b.seeds) > 0 && b.populationLow(now) {
 		if retryAt := b.lastAttempt.Add(b.cfg.RetryInterval); !b.lastAttempt.IsZero() && now.Before(retryAt) {
 			return &StateBootstrapIdle{NextDue: retryAt}
 		}
@@ -326,15 +349,21 @@ func (b *Bootstrap[K, N]) Advance(ctx context.Context, now time.Time, ev Bootstr
 }
 
 // populationLow reports whether the routing table holds fewer nodes than the bootstrap's
-// minimum population.
-func (b *Bootstrap[K, N]) populationLow() bool {
-	return len(b.rt.NearestNodes(b.self.Key(), b.cfg.MinimumPopulation)) < b.cfg.MinimumPopulation
+// minimum population. It reuses the answer of the last check until PopulationCheckInterval
+// has passed.
+func (b *Bootstrap[K, N]) populationLow(now time.Time) bool {
+	if !b.lastCheck.IsZero() && now.Before(b.lastCheck.Add(b.cfg.PopulationCheckInterval)) {
+		return b.lastLow
+	}
+	b.lastCheck = now
+	b.lastLow = len(b.rt.NearestNodes(b.selfKey, b.cfg.MinimumPopulation)) < b.cfg.MinimumPopulation
+	return b.lastLow
 }
 
 // startQuery begins a bootstrap query for the local node's key, seeded with the given
 // nodes.
 func (b *Bootstrap[K, N]) startQuery(ctx context.Context, now time.Time, seeds []N, trigger bootstrapTrigger) BootstrapState {
-	iter := query.NewClosestNodesIter[K, N](b.self.Key())
+	iter := query.NewClosestNodesIter[K, N](b.selfKey)
 
 	qryCfg := query.DefaultQueryConfig()
 	qryCfg.Concurrency = b.cfg.RequestConcurrency
@@ -342,7 +371,7 @@ func (b *Bootstrap[K, N]) startQuery(ctx context.Context, now time.Time, seeds [
 	qryCfg.Timeout = b.cfg.Timeout
 	qryCfg.NumResults = b.cfg.NumResults
 
-	qry, err := query.NewFindCloserQuery[K, N, coordt.NoMessage[K, N]](b.self, BootstrapActivityID, b.self.Key(), iter, seeds, qryCfg)
+	qry, err := query.NewFindCloserQuery[K, N, coordt.NoMessage[K, N]](b.self, BootstrapActivityID, b.selfKey, iter, seeds, qryCfg)
 	if err != nil {
 		// TODO: don't panic
 		panic(err)
@@ -373,6 +402,7 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 		span.SetAttributes(attribute.String("out_state", "StateBootstrapFinished"))
 		b.histogramDuration.Record(ctx, st.Stats.End.Sub(st.Stats.Start).Seconds())
 		b.qry = nil
+		b.lastCheck = time.Time{}
 		return &StateBootstrapFinished[K, N]{
 			Stats:        st.Stats,
 			Target:       st.Target,
@@ -383,6 +413,7 @@ func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev q
 		b.counterFailed.Add(ctx, 1)
 		span.SetAttributes(attribute.String("out_state", "StateBootstrapTimeout"))
 		b.qry = nil
+		b.lastCheck = time.Time{}
 		return &StateBootstrapTimeout{
 			Stats: st.Stats,
 		}
