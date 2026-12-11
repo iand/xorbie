@@ -2,12 +2,17 @@ package publish
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/ipfs/go-libdht/kad/key"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/internal/tiny"
@@ -669,6 +674,209 @@ func TestPoolReportsEarliestNextDueAcrossPublishes(t *testing.T) {
 	// static publish having none must not mask it
 	require.IsType(t, &StatePoolWaiting{}, state)
 	require.Equal(t, epoch.Add(cfg.FollowUp.RequestTimeout), state.(*StatePoolWaiting).NextDue)
+}
+
+// advanceCounter counts the publish advances a pool makes through the spans each advance starts.
+type advanceCounter struct {
+	recorder *tracetest.SpanRecorder
+	seen     int
+}
+
+func newAdvanceCounter(t *testing.T, cfg *PoolConfig) *advanceCounter {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
+	cfg.Tracer = tp.Tracer("")
+	return &advanceCounter{recorder: recorder}
+}
+
+// since returns the number of publish advances made since it was last called.
+func (c *advanceCounter) since() int {
+	n := 0
+	for _, s := range c.recorder.Ended() {
+		if s.Name() == "Pool.advancePublish" {
+			n++
+		}
+	}
+	d := n - c.seen
+	c.seen = n
+	return d
+}
+
+// TestPoolAdvancesOnlyPublishesThatCanProgress checks that the pool advances a publish that has
+// just sent a request or has been given an event, leaves a publish waiting on its requests alone
+// until its earliest deadline, and advances it from that instant on.
+func TestPoolAdvancesOnlyPublishesThatCanProgress(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 2
+	advances := newAdvanceCounter(t, cfg)
+	requestTimeout := DefaultStaticConfig().RequestTimeout
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	msg := tiny.Message{Content: "store this"}
+	a := tiny.NewNode(0b00000100)
+	b := tiny.NewNode(0b00000110)
+
+	state := p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "first", Message: msg, Nodes: []tiny.Node{a}, Quorum: 1})
+	require.Equal(t, a, state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+	advances.since()
+
+	// starting the second publish polls the first, which reports that it is waiting
+	state = p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "second", Message: msg, Nodes: []tiny.Node{b}, Quorum: 1})
+	require.Equal(t, b, state.(*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+	require.Equal(t, 2, advances.since())
+
+	// the second publish, having just sent a request, is polled once more and then waits
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaiting{}, state)
+	require.Equal(t, 1, advances.since())
+
+	// with both publishes waiting and nothing due, a poll advances neither
+	state = p.Advance(ctx, epoch.Add(requestTimeout/2), &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaiting{}, state)
+	require.Equal(t, epoch.Add(requestTimeout), state.(*StatePoolWaiting).NextDue)
+	require.Equal(t, 0, advances.since())
+
+	// at the request deadline both are advanced, though neither request has yet passed it
+	state = p.Advance(ctx, epoch.Add(requestTimeout), &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaiting{}, state)
+	require.Equal(t, 2, advances.since())
+
+	// a store landing for the second publish advances only that publish, which finishes
+	state = p.Advance(ctx, epoch.Add(requestTimeout), &EventPoolStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{ActivityID: "second", NodeID: b, Request: msg})
+	require.Equal(t, coordt.ActivityID("second"), state.(*StatePoolPublishFinished[tiny.Key, tiny.Node]).ActivityID)
+	require.Equal(t, 1, advances.since())
+
+	// once its request deadline has passed, the first publish drops its only node and fails
+	state = p.Advance(ctx, epoch.Add(requestTimeout+time.Nanosecond), &EventPoolPoll{})
+	st, ok := state.(*StatePoolPublishFailure)
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, coordt.ActivityID("first"), st.ActivityID)
+	require.ErrorIs(t, st.Error, ErrQuorumNotReached)
+}
+
+// TestPoolStoppingHeldPublishKeepsSlotsTaken checks that stopping a publish that was held, and so
+// never started, does not free a slot that a running publish holds.
+func TestPoolStoppingHeldPublishKeepsSlotsTaken(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 1
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	msg := tiny.Message{Content: "store this"}
+	start := func(id coordt.ActivityID, n tiny.Node) PoolState {
+		return p.Advance(ctx, epoch, &EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{ActivityID: id, Message: msg, Nodes: []tiny.Node{n}, Quorum: 1})
+	}
+
+	state := start("running", tiny.NewNode(0b00000100))
+	require.IsType(t, &StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]{}, state)
+
+	state = start("held", tiny.NewNode(0b00000101))
+	require.IsType(t, &StatePoolWaiting{}, state)
+
+	state = p.Advance(ctx, epoch, &EventPoolStopPublish{ActivityID: "held"})
+	require.Equal(t, coordt.ActivityID("held"), state.(*StatePoolPublishFailure).ActivityID)
+
+	// the running publish still holds the only slot, so a new publish is held too
+	state = start("later", tiny.NewNode(0b00000110))
+	require.IsType(t, &StatePoolWaiting{}, state)
+}
+
+// TestPoolMatchesPollingEveryPublish drives two pools of static publishes in lockstep through the
+// same random sequence of store outcomes, lost requests, clock steps and stops. The reference pool
+// has every publish marked as not waiting before each advance, so it polls every publish as the
+// pool did before waiting publishes were skipped. Every state the two return must be equal.
+func TestPoolMatchesPollingEveryPublish(t *testing.T) {
+	errNoSpace := errors.New("no space")
+
+	for seed := range uint64(50) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			ctx := context.Background()
+			rng := rand.New(rand.NewPCG(seed, 7))
+			pubs := 1 + rng.IntN(20)
+			cfg := DefaultPoolConfig()
+			cfg.Concurrency = 1 + rng.IntN(pubs)
+
+			fast, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+			require.NoError(t, err)
+			ref, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+			require.NoError(t, err)
+
+			now := epoch
+			advance := func(ev PoolEvent) PoolState {
+				for _, e := range ref.pubs {
+					e.waiting = false
+				}
+				want := ref.Advance(ctx, now, ev)
+				got := fast.Advance(ctx, now, ev)
+				require.Equal(t, want, got)
+				return got
+			}
+
+			var pending []*StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]
+			ended := 0
+			handle := func(st PoolState) bool {
+				switch st := st.(type) {
+				case *StatePoolStoreRecord[tiny.Key, tiny.Node, tiny.Message]:
+					pending = append(pending, st)
+				case *StatePoolPublishFinished[tiny.Key, tiny.Node], *StatePoolPublishFailure:
+					ended++
+				default:
+					return false
+				}
+				return true
+			}
+
+			ids := make([]coordt.ActivityID, pubs)
+			for i := range ids {
+				ids[i] = coordt.ActivityID(fmt.Sprintf("p%d", i))
+				nodes := make([]tiny.Node, 1+rng.IntN(6))
+				for j := range nodes {
+					nodes[j] = tiny.NewNode(tiny.Key(1 + rng.IntN(255)))
+				}
+				handle(advance(&EventPoolStartStatic[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID: ids[i],
+					Message:    tiny.Message{Content: string(ids[i])},
+					Nodes:      nodes,
+					Quorum:     1 + rng.IntN(len(nodes)),
+				}))
+			}
+
+			var ev PoolEvent = &EventPoolPoll{}
+			for step := 0; ended < pubs; step++ {
+				require.Less(t, step, 100000, "publishes did not end")
+				if handle(advance(ev)) {
+					ev = &EventPoolPoll{}
+					continue
+				}
+				ev = &EventPoolPoll{}
+				switch r := rng.IntN(20); {
+				case r == 0:
+					ev = &EventPoolStopPublish{ActivityID: ids[rng.IntN(pubs)]}
+				case r < 5 || len(pending) == 0:
+					now = now.Add(time.Duration(rng.IntN(30)) * time.Second)
+				default:
+					i := rng.IntN(len(pending))
+					req := pending[i]
+					pending = slices.Delete(pending, i, i+1)
+					switch rng.IntN(4) {
+					case 0:
+						ev = &EventPoolStoreRecordFailure[tiny.Key, tiny.Node, tiny.Message]{ActivityID: req.ActivityID, NodeID: req.NodeID, Request: req.Message, Error: errNoSpace}
+					case 1:
+						// the request is lost and its node never replies
+					default:
+						ev = &EventPoolStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{ActivityID: req.ActivityID, NodeID: req.NodeID, Request: req.Message}
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestPoolEventInterfaceConformance(t *testing.T) {

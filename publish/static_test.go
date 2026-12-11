@@ -63,6 +63,130 @@ func TestStaticContactsEverySeedOnce(t *testing.T) {
 	require.IsType(t, &StatePublishWaiting{}, state)
 }
 
+// TestStaticContactsNodesInOrderOnce checks that a static publish contacts its nodes in the order
+// given and contacts a node listed twice only once.
+func TestStaticContactsNodesInOrderOnce(t *testing.T) {
+	ctx := context.Background()
+	a, b, c := tiny.NewNode(6), tiny.NewNode(4), tiny.NewNode(5)
+
+	sm := newStaticTest(t, 3, a, b, a, c)
+
+	var contacted []tiny.Node
+	state := sm.Advance(ctx, epoch, &EventPublishStart[tiny.Key, tiny.Node]{})
+	for {
+		st, ok := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+		if !ok {
+			break
+		}
+		contacted = append(contacted, st.NodeID)
+		state = sm.Advance(ctx, epoch, &EventPublishPoll{})
+	}
+	require.IsType(t, &StatePublishWaiting{}, state)
+	require.Equal(t, []tiny.Node{a, b, c}, contacted)
+}
+
+// TestStaticStoreOutcomes checks how a static publish counts the outcome of a store, including
+// outcomes for nodes outside its set and outcomes that arrive after a request timed out.
+func TestStaticStoreOutcomes(t *testing.T) {
+	a, b := tiny.NewNode(4), tiny.NewNode(5)
+	stranger := tiny.NewNode(9)
+	errNoSpace := fmt.Errorf("no space")
+	requestTimeout := DefaultStaticConfig().RequestTimeout
+	late := epoch.Add(requestTimeout).Add(1)
+
+	type outcome struct {
+		at      time.Time
+		node    tiny.Node
+		success bool
+	}
+
+	testCases := []struct {
+		name      string
+		quorum    int
+		outcomes  []outcome
+		want      string // the type of state after the last outcome
+		contacted []tiny.Node
+		errNodes  []tiny.Node
+	}{
+		{
+			name:      "success from node outside the set is ignored",
+			quorum:    1,
+			outcomes:  []outcome{{at: epoch, node: stranger, success: true}},
+			want:      "waiting",
+			contacted: nil,
+		},
+		{
+			name:      "failure from node outside the set is ignored",
+			quorum:    2,
+			outcomes:  []outcome{{at: epoch, node: stranger}, {at: epoch, node: a, success: true}, {at: epoch, node: b, success: true}},
+			want:      "finished",
+			contacted: []tiny.Node{a, b},
+		},
+		{
+			name:     "repeated success counts once",
+			quorum:   2,
+			outcomes: []outcome{{at: epoch, node: a, success: true}, {at: epoch, node: a, success: true}},
+			want:     "waiting",
+		},
+		{
+			name:      "failure after success is ignored",
+			quorum:    2,
+			outcomes:  []outcome{{at: epoch, node: a, success: true}, {at: epoch, node: a}, {at: epoch, node: b, success: true}},
+			want:      "finished",
+			contacted: []tiny.Node{a, b},
+		},
+		{
+			name:      "success after its request deadline counts while the other node times out",
+			quorum:    1,
+			outcomes:  []outcome{{at: late, node: a, success: true}},
+			want:      "finished",
+			contacted: []tiny.Node{a, b},
+			errNodes:  []tiny.Node{b},
+		},
+		{
+			name:      "failure reports its error",
+			quorum:    1,
+			outcomes:  []outcome{{at: epoch, node: a}, {at: epoch, node: b, success: true}},
+			want:      "finished",
+			contacted: []tiny.Node{a, b},
+			errNodes:  []tiny.Node{a},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			sm := newStaticTest(t, tc.quorum, a, b)
+
+			state := sm.Advance(ctx, epoch, &EventPublishStart[tiny.Key, tiny.Node]{})
+			require.Equal(t, a, state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+			state = sm.Advance(ctx, epoch, &EventPublishPoll{})
+			require.Equal(t, b, state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+
+			for _, o := range tc.outcomes {
+				if o.success {
+					state = sm.Advance(ctx, o.at, &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: o.node})
+				} else {
+					state = sm.Advance(ctx, o.at, &EventPublishStoreRecordFailure[tiny.Key, tiny.Node, tiny.Message]{NodeID: o.node, Error: errNoSpace})
+				}
+			}
+
+			switch tc.want {
+			case "waiting":
+				require.IsType(t, &StatePublishWaiting{}, state)
+			case "finished":
+				st, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+				require.True(t, ok, "state is %T", state)
+				require.Equal(t, tc.contacted, st.Contacted)
+				require.Len(t, st.Errors, len(tc.errNodes))
+				for _, n := range tc.errNodes {
+					require.Equal(t, n, st.Errors[n.String()].Node)
+				}
+			}
+		})
+	}
+}
+
 // TestStaticStoreRecordCarriesDeadline checks that the store record state reports the deadline the
 // request should complete by.
 func TestStaticStoreRecordCarriesDeadline(t *testing.T) {

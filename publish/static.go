@@ -51,20 +51,24 @@ type Static[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// quorum is the number of nodes that must store the record for the operation to succeed
 	quorum int
 
-	// todo holds the nodes that have yet to be asked to store the record, taken from the
-	// node set when the operation starts
-	todo map[string]N
+	// stores holds the progress of the store with each distinct node in nodes, in the order the
+	// nodes are contacted, filled when the operation starts
+	stores []nodeStore[N]
 
-	// waiting holds the nodes that have been asked to store the record but have yet to reply,
-	// each with the deadline its request expires at
-	waiting map[string]storeWait[N]
+	// index maps the string form of a node to its position in stores
+	index map[string]int
 
-	// success holds the nodes that stored the record
-	success map[string]N
+	// next is the position in stores of the next node to consider asking to store the record
+	next int
 
-	// failed holds the nodes that failed to store the record or whose request timed out, each
-	// with the error that dropped it
-	failed map[string]failedStore[N]
+	// waiting is the number of nodes asked to store the record that have yet to reply
+	waiting int
+
+	// success is the number of nodes that stored the record
+	success int
+
+	// failed is the number of nodes that failed to store the record or whose request timed out
+	failed int
 
 	// deadline is the time the whole operation expires at, set when the first request is emitted
 	deadline time.Time
@@ -79,10 +83,21 @@ type storeWait[N any] struct {
 	deadline time.Time
 }
 
-// failedStore holds a node dropped from a static publish and the error that dropped it.
-type failedStore[N any] struct {
-	node N
-	err  error
+type storeStatus int
+
+const (
+	storeTodo storeStatus = iota
+	storeWaiting
+	storeSucceeded
+	storeFailed
+)
+
+type nodeStore[N any] struct {
+	node     N
+	id       string      // the string form of node
+	status   storeStatus // how far the store with node has got
+	deadline time.Time   // the time the request to node expires at, set once it is sent
+	err      error       // the error that dropped node, set once it has failed
 }
 
 // StaticConfig specifies the configuration for a [Static].
@@ -158,10 +173,6 @@ func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](activityID
 		nodes:      nodes,
 		quorum:     quorum,
 		msg:        msg,
-		todo:       map[string]N{},
-		waiting:    map[string]storeWait[N]{},
-		success:    map[string]N{},
-		failed:     map[string]failedStore[N]{},
 	}, nil
 }
 
@@ -171,10 +182,10 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 	defer func() {
 		span.SetAttributes(
 			coordt.AttrOutEvent(out),
-			attribute.Int("todo", len(f.todo)),
-			attribute.Int("waiting", len(f.waiting)),
-			attribute.Int("success", len(f.success)),
-			attribute.Int("failed", len(f.failed)),
+			attribute.Int("todo", len(f.stores)-f.waiting-f.success-f.failed),
+			attribute.Int("waiting", f.waiting),
+			attribute.Int("success", f.success),
+			attribute.Int("failed", f.failed),
 		)
 		span.End()
 	}()
@@ -187,18 +198,17 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 	switch ev := ev.(type) {
 	case *EventPublishStart[K, N]:
 		span.SetAttributes(attribute.Int("nodes", len(f.nodes)), attribute.Int("quorum", f.quorum))
-		for _, n := range f.nodes {
-			f.todo[n.String()] = n
-		}
+		f.start()
 	case *EventPublishStop:
 		return f.fail(ErrPublishStopped)
 	case *EventPublishStoreRecordSuccess[K, N, M]:
-		delete(f.waiting, ev.NodeID.String())
-		f.success[ev.NodeID.String()] = ev.NodeID
+		if s := f.store(ev.NodeID); s != nil && s.status != storeSucceeded {
+			f.settle(s, storeSucceeded, nil)
+		}
 	case *EventPublishStoreRecordFailure[K, N, M]:
-		id := ev.NodeID.String()
-		delete(f.waiting, id)
-		f.failed[id] = failedStore[N]{node: ev.NodeID, err: fmt.Errorf("store record at node %v: %w", ev.NodeID, ev.Error)}
+		if s := f.store(ev.NodeID); s != nil && (s.status == storeTodo || s.status == storeWaiting) {
+			f.settle(s, storeFailed, fmt.Errorf("store record at node %v: %w", ev.NodeID, ev.Error))
+		}
 	case *EventPublishPoll:
 		// ignore, nothing to do
 	default:
@@ -206,40 +216,47 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 	}
 
 	// The whole-operation deadline ends the operation while work is still outstanding.
-	if !f.deadline.IsZero() && now.After(f.deadline) && (len(f.waiting) > 0 || len(f.todo) > 0) {
+	if !f.deadline.IsZero() && now.After(f.deadline) && f.success+f.failed < len(f.stores) {
 		return f.fail(ErrTimeout)
 	}
 
 	// A request whose deadline passes drops its node rather than ending the operation, since only
 	// the quorum, not every node, has to store the record.
-	for k, w := range f.waiting {
-		if now.After(w.deadline) {
-			delete(f.waiting, k)
-			f.failed[k] = failedStore[N]{node: w.node, err: fmt.Errorf("store record at node %v: %w", w.node, ErrTimeout)}
+	if f.waiting > 0 {
+		for i := range f.stores[:f.next] {
+			s := &f.stores[i]
+			if s.status == storeWaiting && now.After(s.deadline) {
+				f.settle(s, storeFailed, fmt.Errorf("store record at node %v: %w", s.node, ErrTimeout))
+			}
 		}
 	}
 
 	// The quorum having stored the record finishes the operation, abandoning any node still outstanding.
-	if len(f.success) >= f.quorum {
+	if f.success >= f.quorum {
 		return f.finished()
 	}
 
-	for k, n := range f.todo {
-		delete(f.todo, k)
+	for f.next < len(f.stores) {
+		s := &f.stores[f.next]
+		f.next++
+		if s.status != storeTodo {
+			continue
+		}
 		if f.deadline.IsZero() {
 			f.deadline = now.Add(f.cfg.Timeout)
 		}
-		deadline := earlier(now.Add(f.cfg.RequestTimeout), f.deadline)
-		f.waiting[k] = storeWait[N]{node: n, deadline: deadline}
+		s.status = storeWaiting
+		s.deadline = earlier(now.Add(f.cfg.RequestTimeout), f.deadline)
+		f.waiting++
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: f.activityID,
-			NodeID:     n,
+			NodeID:     s.node,
 			Message:    f.msg,
-			Deadline:   deadline,
+			Deadline:   s.deadline,
 		}
 	}
 
-	if len(f.waiting) > 0 {
+	if f.waiting > 0 {
 		return &StatePublishWaiting{
 			ActivityID: f.activityID,
 			NextDue:    f.nextDue(),
@@ -250,23 +267,65 @@ func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev Publish
 	return f.fail(ErrQuorumNotReached)
 }
 
+func (f *Static[K, N, M]) start() {
+	f.stores = make([]nodeStore[N], 0, len(f.nodes))
+	f.index = make(map[string]int, len(f.nodes))
+	for _, n := range f.nodes {
+		id := n.String()
+		if _, dup := f.index[id]; dup {
+			continue
+		}
+		f.index[id] = len(f.stores)
+		f.stores = append(f.stores, nodeStore[N]{node: n, id: id})
+	}
+}
+
+func (f *Static[K, N, M]) store(n N) *nodeStore[N] {
+	i, ok := f.index[n.String()]
+	if !ok {
+		return nil
+	}
+	return &f.stores[i]
+}
+
+func (f *Static[K, N, M]) settle(s *nodeStore[N], status storeStatus, err error) {
+	switch s.status {
+	case storeWaiting:
+		f.waiting--
+	case storeSucceeded:
+		f.success--
+	case storeFailed:
+		f.failed--
+	}
+	switch status {
+	case storeSucceeded:
+		f.success++
+	case storeFailed:
+		f.failed++
+	}
+	s.status = status
+	s.err = err
+}
+
 // finished reports the operation as finished, listing every node with a settled outcome and the
 // error returned by each that failed.
 func (f *Static[K, N, M]) finished() PublishState {
-	contacted := make([]N, 0, len(f.success)+len(f.failed))
+	contacted := make([]N, 0, f.success+f.failed)
 	errs := make(map[string]struct {
 		Node N
 		Err  error
-	}, len(f.failed))
-	for _, n := range f.success {
-		contacted = append(contacted, n)
-	}
-	for k, fs := range f.failed {
-		contacted = append(contacted, fs.node)
-		errs[k] = struct {
-			Node N
-			Err  error
-		}{Node: fs.node, Err: fs.err}
+	}, f.failed)
+	for _, s := range f.stores {
+		switch s.status {
+		case storeSucceeded:
+			contacted = append(contacted, s.node)
+		case storeFailed:
+			contacted = append(contacted, s.node)
+			errs[s.id] = struct {
+				Node N
+				Err  error
+			}{Node: s.node, Err: s.err}
+		}
 	}
 
 	return &StatePublishFinished[K, N]{
@@ -292,8 +351,10 @@ func (f *Static[K, N, M]) failure() *StatePublishFailure {
 // nextDue returns the earliest deadline among the outstanding requests and the whole operation.
 func (f *Static[K, N, M]) nextDue() time.Time {
 	due := f.deadline
-	for _, w := range f.waiting {
-		due = earlier(due, w.deadline)
+	for _, s := range f.stores[:f.next] {
+		if s.status == storeWaiting {
+			due = earlier(due, s.deadline)
+		}
 	}
 	return due
 }

@@ -25,9 +25,11 @@ type Publish = coordt.StateMachine[PublishEvent, PublishState]
 //
 // Advancing the pool advances each active publish in turn and returns the first instruction any
 // of them produces, so a single advance emits work for one publish only. A publish that is
-// merely waiting has no instruction to hand out and does not stop the walk. If no publish has
-// work the pool reports [StatePoolWaiting], carrying the earliest time any of them could make
-// progress, and if it has no publishes at all it reports [StatePoolIdle].
+// merely waiting has no instruction to hand out and does not stop the walk. A publish whose last
+// advance reported that it was waiting is not advanced again until an event addressed to it
+// arrives or the time it reported is reached, since until then it would report the same state.
+// If no publish has work the pool reports [StatePoolWaiting], carrying the earliest time any of
+// them could make progress, and if it has no publishes at all it reports [StatePoolIdle].
 type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// self is the node id of the system the pool is running on, passed to each publish it creates
 	self N
@@ -37,6 +39,9 @@ type Pool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 
 	// pubIndex maps a publish operation's id to its entry
 	pubIndex map[coordt.ActivityID]*pubEntry[K, N]
+
+	// active is the number of publishes in pubs that have been started
+	active int
 
 	// cfg is a copy of the optional configuration supplied to the Pool
 	cfg PoolConfig
@@ -51,6 +56,20 @@ type pubEntry[K kad.Key[K], N kad.NodeID[K]] struct {
 	sm         Publish
 	target     K
 	started    bool
+
+	// waiting records that the publish's last advance reported a waiting state, which a poll
+	// repeats until nextDue is reached
+	waiting bool
+
+	// nextDue is the time reported with the waiting state, zero if the publish reported none
+	nextDue time.Time
+}
+
+func (e *pubEntry[K, N]) due(now time.Time) bool {
+	if !e.waiting {
+		return true
+	}
+	return !e.nextDue.IsZero() && !now.Before(e.nextDue)
 }
 
 // PoolConfig specifies the configuration for a publish [Pool].
@@ -138,12 +157,12 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 	// the earliest due time is accumulated across the publishes advanced by this call
 	p.nextDue = time.Time{}
 
-	sm, bev, fail := p.handleEvent(ctx, ev)
+	target, bev, fail := p.handleEvent(ctx, ev)
 	if fail != nil {
 		return fail
 	}
-	if sm != nil && bev != nil {
-		if state, terminal := p.advancePublish(ctx, now, sm, bev); terminal {
+	if target != nil && bev != nil {
+		if state, terminal := p.advancePublish(ctx, now, target, bev); terminal {
 			return state
 		}
 	}
@@ -153,38 +172,32 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 	}
 
 	for _, e := range p.pubs {
-		if e.sm == sm {
+		if e == target {
 			continue
 		}
 
 		var pev PublishEvent
 		switch {
+		case e.started && !e.due(now):
+			p.recordDue(e.nextDue)
+			continue
 		case e.started:
 			pev = &EventPublishPoll{}
-		case p.activeCount() < p.cfg.Concurrency:
+		case p.active < p.cfg.Concurrency:
 			e.started = true
+			p.active++
 			pev = &EventPublishStart[K, N]{Target: e.target}
 		default:
 			continue
 		}
 
-		if state, terminal := p.advancePublish(ctx, now, e.sm, pev); terminal {
+		if state, terminal := p.advancePublish(ctx, now, e, pev); terminal {
 			return state
 		}
 	}
 
 	// no publish produced an instruction, so the pool has nothing to do but wait
 	return &StatePoolWaiting{NextDue: p.nextDue}
-}
-
-func (p *Pool[K, N, M]) activeCount() int {
-	n := 0
-	for _, e := range p.pubs {
-		if e.started {
-			n++
-		}
-	}
-	return n
 }
 
 func (p *Pool[K, N, M]) addPub(activityID coordt.ActivityID, sm Publish, target K) {
@@ -197,6 +210,9 @@ func (p *Pool[K, N, M]) removePub(activityID coordt.ActivityID) {
 	for i := range p.pubs {
 		if p.pubs[i].activityID != activityID {
 			continue
+		}
+		if p.pubs[i].started {
+			p.active--
 		}
 		copy(p.pubs[i:], p.pubs[i+1:])
 		p.pubs[len(p.pubs)-1] = nil
@@ -221,10 +237,10 @@ func (p *Pool[K, N, M]) recordDue(due time.Time) {
 // handleEvent routes a [PoolEvent] to the publish it concerns. A start event creates the publish
 // and holds it for the walk to start under the concurrency limit; if the publish cannot be created
 // the third result is a [StatePoolPublishFailure] for the caller to return, rather than the start
-// being dropped. For an event addressed to a running publish, sm and out carry that publish and
-// the event to deliver to it. All three results are nil when no publish matches the event, either
-// because it carries an unknown activity id or because it is not a per-publish event.
-func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publish, out PublishEvent, fail PoolState) {
+// being dropped. For an event addressed to a running publish, target and out carry that publish's
+// entry and the event to deliver to it. All three results are nil when no publish matches the
+// event, either because it carries an unknown activity id or because it is not a per-publish event.
+func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (target *pubEntry[K, N], out PublishEvent, fail PoolState) {
 	_, span := p.cfg.Tracer.Start(ctx, "Pool.handleEvent", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
 		span.SetAttributes(coordt.AttrOutEvent(out))
@@ -261,12 +277,12 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 
 	case *EventPoolStopPublish:
 		if e, ok := p.pubIndex[ev.ActivityID]; ok {
-			return e.sm, &EventPublishStop{}, nil
+			return e, &EventPublishStop{}, nil
 		}
 
 	case *EventPoolGetCloserNodesSuccess[K, N]:
 		if e, ok := p.pubIndex[ev.ActivityID]; ok {
-			return e.sm, &EventPublishNodeResponse[K, N]{
+			return e, &EventPublishNodeResponse[K, N]{
 				NodeID:      ev.NodeID,
 				CloserNodes: ev.CloserNodes,
 			}, nil
@@ -274,7 +290,7 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 
 	case *EventPoolGetCloserNodesFailure[K, N]:
 		if e, ok := p.pubIndex[ev.ActivityID]; ok {
-			return e.sm, &EventPublishNodeFailure[K, N]{
+			return e, &EventPublishNodeFailure[K, N]{
 				NodeID: ev.NodeID,
 				Error:  ev.Error,
 			}, nil
@@ -282,7 +298,7 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 
 	case *EventPoolStoreRecordSuccess[K, N, M]:
 		if e, ok := p.pubIndex[ev.ActivityID]; ok {
-			return e.sm, &EventPublishStoreRecordSuccess[K, N, M]{
+			return e, &EventPublishStoreRecordSuccess[K, N, M]{
 				NodeID:   ev.NodeID,
 				Request:  ev.Request,
 				Response: ev.Response,
@@ -291,7 +307,7 @@ func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (sm Publi
 
 	case *EventPoolStoreRecordFailure[K, N, M]:
 		if e, ok := p.pubIndex[ev.ActivityID]; ok {
-			return e.sm, &EventPublishStoreRecordFailure[K, N, M]{
+			return e, &EventPublishStoreRecordFailure[K, N, M]{
 				NodeID:  ev.NodeID,
 				Request: ev.Request,
 				Error:   ev.Error,
@@ -318,11 +334,12 @@ func (p *Pool[K, N, M]) startFailure(activityID coordt.ActivityID, err error) *S
 // advancePublish advances the given publish and translates the state it reports into a
 // [PoolState]. The boolean reports whether that state is one the pool should return; when it
 // is false the publish produced no instruction and the returned state is nil.
-func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Publish, bev PublishEvent) (PoolState, bool) {
+func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, e *pubEntry[K, N], bev PublishEvent) (PoolState, bool) {
 	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.advancePublish", trace.WithAttributes(coordt.AttrInEvent(bev)))
 	defer span.End()
 
-	state := sm.Advance(ctx, now, bev)
+	state := e.sm.Advance(ctx, now, bev)
+	e.waiting = false
 	switch st := state.(type) {
 	case *StatePublishFindCloser[K, N]:
 		return &StatePoolFindCloser[K, N]{
@@ -334,6 +351,8 @@ func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, sm Pu
 	case *StatePublishWaiting:
 		// A waiting publish has no instruction for the caller, so it does not end the walk.
 		// The time recorded here is reported only if no publish has work to hand out.
+		e.waiting = true
+		e.nextDue = st.NextDue
 		p.recordDue(st.NextDue)
 	case *StatePublishStoreRecord[K, N, M]:
 		return &StatePoolStoreRecord[K, N, M]{

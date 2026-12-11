@@ -1,7 +1,7 @@
 package coordt
 
 import (
-	"fmt"
+	"reflect"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -18,12 +18,19 @@ const (
 
 // AttrInEvent creates an attribute that records the type of an event being supplied to a state machine.
 func AttrInEvent(t any) attribute.KeyValue {
-	return attribute.String(AttrKeyInEvent, fmt.Sprintf("%T", t))
+	return attribute.String(AttrKeyInEvent, typeName(t))
 }
 
 // AttrOutEvent creates an attribute that records the type of an event being returned by a state machine.
 func AttrOutEvent(t any) attribute.KeyValue {
-	return attribute.String(AttrKeyOutEvent, fmt.Sprintf("%T", t))
+	return attribute.String(AttrKeyOutEvent, typeName(t))
+}
+
+func typeName(t any) string {
+	if t == nil {
+		return "<nil>"
+	}
+	return reflect.TypeOf(t).String()
 }
 
 // NoopTracer returns a tracer that does not emit traces. It is the default for any
