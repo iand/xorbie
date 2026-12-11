@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/key"
 
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/netsize"
@@ -344,6 +345,9 @@ type RoutingBehaviour[K kad.Key[K], N kad.NodeID[K]] struct {
 	// self is the node id of the system the dht is running on
 	self N
 
+	// selfKey is the key of self
+	selfKey K
+
 	// cfg is a copy of the optional configuration supplied to the behaviour
 	cfg RoutingConfig[K, N]
 
@@ -495,6 +499,7 @@ func ComposeRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](
 
 	r := &RoutingBehaviour[K, N]{
 		self:      self,
+		selfKey:   self.Key(),
 		cfg:       *cfg,
 		bootstrap: bootstrap,
 		include:   include,
@@ -685,9 +690,8 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 
 	case *EventAddNodes[K, N]:
 		span.SetAttributes(attribute.String("event", "EventAddNodes"))
-		self := r.self.String()
 		for _, id := range ev.NodeIDs {
-			if id.String() == self {
+			if key.Equal(id.Key(), r.selfKey) {
 				continue
 			}
 			cmd := &routing.EventIncludeAddCandidate[K, N]{
@@ -700,7 +704,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		return r.nextPendingOutbound()
 
 	case *EventRoutingUpdated[K, N]:
-		span.SetAttributes(attribute.String("event", "EventRoutingUpdated"), attribute.String("nodeid", ev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventRoutingUpdated"), attribute.String("nodeid", ev.NodeID.String()))
+		}
 		cmd := &routing.EventProbeAdd[K, N]{
 			NodeID: ev.NodeID,
 		}
@@ -708,7 +714,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		return r.advanceProbe(ctx, now, cmd)
 
 	case *EventGetCloserNodesSuccess[K, N]:
-		span.SetAttributes(attribute.String("event", "EventGetCloserNodesSuccess"), attribute.String("activityid", string(ev.ActivityID)), attribute.String("nodeid", ev.To.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventGetCloserNodesSuccess"), attribute.String("activityid", string(ev.ActivityID)), attribute.String("nodeid", ev.To.String()))
+		}
 		switch ev.ActivityID {
 		case routing.BootstrapActivityID:
 			r.queueAddNodesEvent(ev.CloserNodes)
@@ -763,7 +771,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 			panic(fmt.Sprintf("unexpected activity id: %s", ev.ActivityID))
 		}
 	case *EventGetCloserNodesFailure[K, N]:
-		span.SetAttributes(attribute.String("event", "EventGetCloserNodesFailure"), attribute.String("activityid", string(ev.ActivityID)), attribute.String("nodeid", ev.To.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventGetCloserNodesFailure"), attribute.String("activityid", string(ev.ActivityID)), attribute.String("nodeid", ev.To.String()))
+		}
 		span.RecordError(ev.Err)
 		switch ev.ActivityID {
 		case routing.BootstrapActivityID:
@@ -812,9 +822,11 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 			panic(fmt.Sprintf("unexpected activity id: %s", ev.ActivityID))
 		}
 	case *EventNotifyConnectivity[K, N]:
-		span.SetAttributes(attribute.String("event", "EventNotifyConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventNotifyConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
+		}
 		// ignore self
-		if r.self.String() == ev.NodeID.String() {
+		if key.Equal(ev.NodeID.Key(), r.selfKey) {
 			break
 		}
 		r.cfg.Logger.Debug("node has connectivity", logAttrNodeID(ev.NodeID))
@@ -834,7 +846,9 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 		}
 		return r.advanceProbe(ctx, now, cmdProbe)
 	case *EventNotifyNonConnectivity[K, N]:
-		span.SetAttributes(attribute.String("event", "EventNotifyNonConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("event", "EventNotifyNonConnectivity"), attribute.String("nodeid", ev.NodeID.String()))
+		}
 
 		// tell the probe state machine to remove the node from the routing table and probe list
 		cmdProbe := &routing.EventProbeRemove[K, N]{

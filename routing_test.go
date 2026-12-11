@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/internal/kadtest"
@@ -469,6 +472,87 @@ func TestRoutingAddNodesBatch(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestRoutingNotifyConnectivitySkipsSelf checks that an [EventNotifyConnectivity] for the self
+// node reaches neither include nor probe, while one for another node reaches both.
+func TestRoutingNotifyConnectivitySkipsSelf(t *testing.T) {
+	_, nodes, err := linearTopology(3)
+	require.NoError(t, err)
+
+	self := nodes[0].NodeID
+
+	testCases := []struct {
+		name string
+		node tiny.Node
+		want bool
+	}{
+		{name: "self", node: self, want: false},
+		{name: "other", node: nodes[2].NodeID, want: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			include := idleInclude()
+			probe := idleProbe()
+			b, err := ComposeRoutingBehaviour(self, idleBootstrap(), include, probe, idleExplore(), DefaultRoutingConfig[tiny.Key, tiny.Node]())
+			require.NoError(t, err)
+
+			b.Notify(ctx, &EventNotifyConnectivity[tiny.Key, tiny.Node]{NodeID: tc.node})
+			b.Perform(ctx)
+
+			var included, probed bool
+			for _, ev := range include.Received {
+				if add, ok := ev.(*routing.EventIncludeAddCandidate[tiny.Key, tiny.Node]); ok && add.NodeID == tc.node {
+					included = true
+				}
+			}
+			for _, ev := range probe.Received {
+				if n, ok := ev.(*routing.EventProbeNotifyConnectivity[tiny.Key, tiny.Node]); ok && n.NodeID == tc.node {
+					probed = true
+				}
+			}
+			require.Equal(t, tc.want, included, "include candidate")
+			require.Equal(t, tc.want, probed, "probe notification")
+		})
+	}
+}
+
+// TestRoutingInboundSpanRecordsNodeID checks that the routing behaviour still labels its inbound
+// span with the node id when the span is recording.
+func TestRoutingInboundSpanRecordsNodeID(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+
+	_, nodes, err := linearTopology(3)
+	require.NoError(t, err)
+
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
+
+	cfg := DefaultRoutingConfig[tiny.Key, tiny.Node]()
+	cfg.Tracer = tp.Tracer("")
+	b, err := ComposeRoutingBehaviour(nodes[0].NodeID, idleBootstrap(), idleInclude(), idleProbe(), idleExplore(), cfg)
+	require.NoError(t, err)
+
+	other := nodes[2].NodeID
+	b.Notify(ctx, &EventNotifyConnectivity[tiny.Key, tiny.Node]{NodeID: other})
+	b.Perform(ctx)
+
+	var found bool
+	for _, s := range recorder.Ended() {
+		if s.Name() != "RoutingBehaviour.performNextInbound" {
+			continue
+		}
+		for _, kv := range s.Attributes() {
+			if kv == attribute.String("nodeid", other.String()) {
+				found = true
+			}
+		}
+	}
+	require.True(t, found, "performNextInbound span has no nodeid attribute for %s", other)
 }
 
 // TestRoutingAddNodesStartsEveryCheck checks that when one [EventAddNodes] lets include start

@@ -210,7 +210,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 		// ignore, nothing to do
 	case *EventProbeAdd[K, N]:
 		// check presence in routing table
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 		if _, found := p.rt.GetNode(tev.NodeID.Key()); !found {
 			// ignore if not in routing table
 			span.RecordError(errors.New("node not in routing table"))
@@ -226,7 +228,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 		// TODO: if node was in ongoing list return a state that can signal the caller to cancel any prior outbound message
 		p.nvl.Put(nv)
 	case *EventProbeRemove[K, N]:
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 
 		p.rt.RemoveKey(tev.NodeID.Key())
 		p.nvl.Remove(tev.NodeID)
@@ -236,7 +240,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 
 	case *EventProbeConnectivityCheckSuccess[K, N]:
 		p.counterChecksPassed.Add(ctx, 1)
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 		nv, found := p.nvl.Get(tev.NodeID)
 		if !found {
 			// ignore message for unknown node, which might have been removed
@@ -252,7 +258,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 	case *EventProbeConnectivityCheckFailure[K, N]:
 		// probe failed, so remove from routing table and from list
 		p.counterChecksFailed.Add(ctx, 1)
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 		span.RecordError(tev.Error)
 
 		p.rt.RemoveKey(tev.NodeID.Key())
@@ -261,7 +269,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 			NodeID: tev.NodeID,
 		}
 	case *EventProbeConnectivityCheckDropped[K, N]:
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 		nv, found := p.nvl.Get(tev.NodeID)
 		if !found {
 			// ignore message for unknown node, which might have been removed
@@ -274,7 +284,9 @@ func (p *Probe[K, N]) Advance(ctx context.Context, now time.Time, ev ProbeEvent)
 		p.nvl.Put(nv)
 
 	case *EventProbeNotifyConnectivity[K, N]:
-		span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		if span.IsRecording() {
+			span.SetAttributes(attribute.String("nodeid", tev.NodeID.String()))
+		}
 		nv, found := p.nvl.Get(tev.NodeID)
 		if !found {
 			// ignore message for unknown node, which might have been removed
