@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ipfs/go-libdht/kad/kadtest"
 	"github.com/ipfs/go-libdht/kad/key"
 	"github.com/ipfs/go-libdht/kad/triert"
 	"github.com/stretchr/testify/require"
@@ -348,6 +349,60 @@ func TestIncludeReportsNextDue(t *testing.T) {
 	state = p.Advance(ctx, later, &EventIncludePoll{})
 	require.IsType(t, &StateIncludeWaitingAtCapacity{}, state)
 	require.Equal(t, now.Add(cfg.Timeout), state.(*StateIncludeWaitingAtCapacity).NextDue)
+}
+
+func TestIncludeIgnoresCandidateInTableUnderCheck(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIncludeConfig()
+	cfg.Concurrency = 1
+
+	rt, err := triert.New(tiny.NewNode(128), nil)
+	require.NoError(t, err)
+
+	p, err := NewInclude(rt, cfg)
+	require.NoError(t, err)
+
+	a := tiny.NewNode(0b00000100)
+	b := tiny.NewNode(0b00001000)
+
+	// start a check of a, then add a to the table by another route while the check runs
+	state := p.Advance(ctx, epoch, &EventIncludeAddCandidate[tiny.Key, tiny.Node]{NodeID: a})
+	require.IsType(t, &StateIncludeConnectivityCheck[tiny.Key, tiny.Node]{}, state)
+	require.True(t, rt.AddNode(a))
+
+	// a is ignored and its check still holds the only slot
+	state = p.Advance(ctx, epoch, &EventIncludeAddCandidate[tiny.Key, tiny.Node]{NodeID: a})
+	require.IsType(t, &StateIncludeWaitingAtCapacity{}, state)
+
+	// the check's success releases the slot without a routing update, since a is already present
+	state = p.Advance(ctx, epoch, &EventIncludeConnectivityCheckSuccess[tiny.Key, tiny.Node]{NodeID: a})
+	require.IsType(t, &StateIncludeIdle{}, state)
+
+	// the freed slot is used for the next candidate
+	state = p.Advance(ctx, epoch, &EventIncludeAddCandidate[tiny.Key, tiny.Node]{NodeID: b})
+	require.IsType(t, &StateIncludeConnectivityCheck[tiny.Key, tiny.Node]{}, state)
+	require.Equal(t, b, state.(*StateIncludeConnectivityCheck[tiny.Key, tiny.Node]).NodeID)
+}
+
+// TestIncludeKnownCandidateDoesNotAllocate uses 32-bit keys because a tiny key is small enough
+// to format and box without allocating.
+func TestIncludeKnownCandidateDoesNotAllocate(t *testing.T) {
+	ctx := context.Background()
+
+	rt, err := triert.New(kadtest.NewID(kadtest.Key32(0)), nil)
+	require.NoError(t, err)
+
+	a := kadtest.NewID(kadtest.Key32(0x12345678))
+	require.True(t, rt.AddNode(a))
+
+	p, err := NewInclude(rt, DefaultIncludeConfig())
+	require.NoError(t, err)
+
+	ev := &EventIncludeAddCandidate[kadtest.Key32, benchNode]{NodeID: a}
+	allocs := testing.AllocsPerRun(100, func() {
+		p.Advance(ctx, epoch, ev)
+	})
+	require.Zero(t, allocs)
 }
 
 // keyCountingNode is a node that counts the calls made to its Key method.

@@ -201,16 +201,17 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 	switch tev := ev.(type) {
 	case *EventIncludeAddCandidate[K, N]:
 		k := tev.NodeID.Key()
-		hk := key.HexString(k)
 
-		// Ignore if already running a check
-		_, checking := in.checks[hk]
-		if checking {
+		// Ignore if node already in routing table. Most candidates are, so this is
+		// checked before the hex key is formatted.
+		if _, exists := in.rt.GetNode(k); exists {
 			break
 		}
 
-		// Ignore if node already in routing table
-		if _, exists := in.rt.GetNode(k); exists {
+		// Ignore if already running a check
+		hk := key.HexString(k)
+		_, checking := in.checks[hk]
+		if checking {
 			break
 		}
 

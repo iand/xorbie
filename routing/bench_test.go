@@ -53,10 +53,14 @@ func BenchmarkInclude(b *testing.B) {
 			if err != nil {
 				b.Fatalf("new include: %v", err)
 			}
+			events := make([]IncludeEvent, n)
+			for i, node := range known {
+				events[i] = &EventIncludeAddCandidate[kadtest.Key32, benchNode]{NodeID: node}
+			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
-				in.Advance(ctx, now, &EventIncludeAddCandidate[kadtest.Key32, benchNode]{NodeID: known[i%n]})
+				in.Advance(ctx, now, events[i%n])
 			}
 		})
 	}
