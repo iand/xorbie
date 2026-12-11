@@ -199,14 +199,17 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 
 	switch tev := ev.(type) {
 	case *EventIncludeAddCandidate[K, N]:
+		k := tev.NodeID.Key()
+		hk := key.HexString(k)
+
 		// Ignore if already running a check
-		_, checking := in.checks[key.HexString(tev.NodeID.Key())]
+		_, checking := in.checks[hk]
 		if checking {
 			break
 		}
 
 		// Ignore if node already in routing table
-		if _, exists := in.rt.GetNode(tev.NodeID.Key()); exists {
+		if _, exists := in.rt.GetNode(k); exists {
 			break
 		}
 
@@ -215,13 +218,14 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 			in.counterCandidatesDroppedCapacity.Add(ctx, 1)
 			return &StateIncludeWaitingFull{}
 		}
-		in.candidates.Enqueue(ctx, tev.NodeID)
+		in.candidates.Enqueue(tev.NodeID, hk)
 
 	case *EventIncludeConnectivityCheckSuccess[K, N]:
 		in.counterChecksPassed.Add(ctx, 1)
-		ch, ok := in.checks[key.HexString(tev.NodeID.Key())]
+		hk := key.HexString(tev.NodeID.Key())
+		ch, ok := in.checks[hk]
 		if ok {
-			delete(in.checks, key.HexString(tev.NodeID.Key()))
+			delete(in.checks, hk)
 			if in.rt.AddNode(tev.NodeID) {
 				return &StateIncludeRoutingUpdated[K, N]{
 					NodeID: ch.NodeID,
@@ -261,7 +265,7 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 		return &StateIncludeWaitingAtCapacity{NextDue: in.nextDue()}
 	}
 
-	candidate, ok := in.candidates.Dequeue(ctx)
+	candidate, hk, ok := in.candidates.Dequeue()
 	if !ok {
 		// No candidate in queue
 		if len(in.checks) > 0 {
@@ -271,7 +275,7 @@ func (in *Include[K, N]) Advance(ctx context.Context, now time.Time, ev IncludeE
 	}
 
 	deadline := now.Add(in.cfg.Timeout)
-	in.checks[key.HexString(candidate.Key())] = check[K, N]{
+	in.checks[hk] = check[K, N]{
 		NodeID:   candidate,
 		Deadline: deadline,
 	}
@@ -298,50 +302,55 @@ func (in *Include[K, N]) nextDue() time.Time {
 	return earliest
 }
 
-// nodeQueue is a bounded queue of unique NodeIDs
+// nodeQueue is a bounded queue of unique NodeIDs, each held with the hexadecimal form of its key.
 type nodeQueue[K kad.Key[K], N kad.NodeID[K]] struct {
 	capacity int
-	nodes    []N
+	nodes    []queuedNode[N]
 	keys     map[string]struct{}
+}
+
+type queuedNode[N any] struct {
+	id N
+	hk string
 }
 
 func newNodeQueue[K kad.Key[K], N kad.NodeID[K]](capacity int) *nodeQueue[K, N] {
 	return &nodeQueue[K, N]{
 		capacity: capacity,
-		nodes:    make([]N, 0, capacity),
+		nodes:    make([]queuedNode[N], 0, capacity),
 		keys:     make(map[string]struct{}, capacity),
 	}
 }
 
-// Enqueue adds a node to the queue. It returns true if the node was
-// added and false otherwise.
-func (q *nodeQueue[K, N]) Enqueue(ctx context.Context, id N) bool {
+// Enqueue adds a node, whose key has the hexadecimal form hk, to the queue. It returns true if
+// the node was added and false otherwise.
+func (q *nodeQueue[K, N]) Enqueue(id N, hk string) bool {
 	if len(q.nodes) == q.capacity {
 		return false
 	}
 
-	if _, exists := q.keys[key.HexString(id.Key())]; exists {
+	if _, exists := q.keys[hk]; exists {
 		return false
 	}
 
-	q.nodes = append(q.nodes, id)
-	q.keys[key.HexString(id.Key())] = struct{}{}
+	q.nodes = append(q.nodes, queuedNode[N]{id: id, hk: hk})
+	q.keys[hk] = struct{}{}
 	return true
 }
 
-// Dequeue reads an node from the queue. It returns the node and a true value
-// if a node was read or nil and false if no node was read.
-func (q *nodeQueue[K, N]) Dequeue(ctx context.Context) (N, bool) {
+// Dequeue reads a node from the queue. It returns the node, the hexadecimal form of its key and
+// a true value if a node was read, or zero values and false if no node was read.
+func (q *nodeQueue[K, N]) Dequeue() (N, string, bool) {
 	if len(q.nodes) == 0 {
 		var v N
-		return v, false
+		return v, "", false
 	}
 
-	var id N
-	id, q.nodes = q.nodes[0], q.nodes[1:]
-	delete(q.keys, key.HexString(id.Key()))
+	var qn queuedNode[N]
+	qn, q.nodes = q.nodes[0], q.nodes[1:]
+	delete(q.keys, qn.hk)
 
-	return id, true
+	return qn.id, qn.hk, true
 }
 
 func (q *nodeQueue[K, N]) HasCapacity() bool {

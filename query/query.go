@@ -123,9 +123,9 @@ func DefaultQueryConfig() *QueryConfig {
 // The node the query is running on is excluded throughout, both from the seed set and from
 // the closer nodes carried by any response.
 type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
-	// self is the node id of the system the query is running on. It is excluded from the seed
-	// set and from the closer nodes carried by any response.
-	self N
+	// selfKey is the Kademlia key of the node the query is running on. That node is excluded
+	// from the seed set and from the closer nodes carried by any response.
+	selfKey K
 
 	// id is the query id the query reports its progress under
 	id coordt.ActivityID
@@ -269,9 +269,10 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 		return nil, err
 	}
 
+	selfKey := self.Key()
 	for _, node := range knownClosestNodes {
 		// exclude self from closest nodes
-		if key.Equal(node.Key(), self.Key()) {
+		if key.Equal(node.Key(), selfKey) {
 			continue
 		}
 		iter.Add(&NodeStatus[K, N]{
@@ -281,12 +282,12 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 	}
 
 	return &Query[K, N, M]{
-		self:   self,
-		id:     id,
-		cfg:    *cfg,
-		msg:    msg,
-		iter:   iter,
-		target: target,
+		selfKey: selfKey,
+		id:      id,
+		cfg:     *cfg,
+		msg:     msg,
+		iter:    iter,
+		target:  target,
 	}, nil
 }
 
@@ -591,7 +592,7 @@ func (q *Query[K, N, M]) onNodeResponse(node N, closer []N) {
 	// add closer nodes to list
 	for _, id := range closer {
 		// exclude self from closest nodes
-		if key.Equal(id.Key(), q.self.Key()) {
+		if key.Equal(id.Key(), q.selfKey) {
 			continue
 		}
 		q.iter.Add(&NodeStatus[K, N]{

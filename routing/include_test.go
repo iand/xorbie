@@ -349,3 +349,84 @@ func TestIncludeReportsNextDue(t *testing.T) {
 	require.IsType(t, &StateIncludeWaitingAtCapacity{}, state)
 	require.Equal(t, now.Add(cfg.Timeout), state.(*StateIncludeWaitingAtCapacity).NextDue)
 }
+
+// keyCountingNode is a node that counts the calls made to its Key method.
+type keyCountingNode struct {
+	tiny.Node
+	calls *int
+}
+
+func (n keyCountingNode) Key() tiny.Key {
+	*n.calls++
+	return n.Node.Key()
+}
+
+// TestIncludeKeyCalls checks how many times the include state machine computes a node's key while
+// handling each event, since a driver's key may be costly to compute.
+func TestIncludeKeyCalls(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIncludeConfig()
+	cfg.Concurrency = 1
+
+	calls := 0
+	a := keyCountingNode{Node: tiny.NewNode(0b00000100), calls: &calls}
+	b := keyCountingNode{Node: tiny.NewNode(0b00001000), calls: &calls}
+
+	rt, err := triert.New[tiny.Key, keyCountingNode](keyCountingNode{Node: tiny.NewNode(128), calls: &calls}, nil)
+	require.NoError(t, err)
+
+	p, err := NewInclude[tiny.Key, keyCountingNode](rt, cfg)
+	require.NoError(t, err)
+
+	steps := []struct {
+		name      string
+		ev        IncludeEvent
+		wantState IncludeState
+		wantCalls int
+	}{
+		{
+			name:      "add candidate and start its check",
+			ev:        &EventIncludeAddCandidate[tiny.Key, keyCountingNode]{NodeID: a},
+			wantState: &StateIncludeConnectivityCheck[tiny.Key, keyCountingNode]{},
+			wantCalls: 1,
+		},
+		{
+			name:      "add candidate already being checked",
+			ev:        &EventIncludeAddCandidate[tiny.Key, keyCountingNode]{NodeID: a},
+			wantState: &StateIncludeWaitingAtCapacity{},
+			wantCalls: 1,
+		},
+		{
+			name:      "add candidate to the queue",
+			ev:        &EventIncludeAddCandidate[tiny.Key, keyCountingNode]{NodeID: b},
+			wantState: &StateIncludeWaitingAtCapacity{},
+			wantCalls: 1,
+		},
+		{
+			name:      "check fails and queued candidate starts its check",
+			ev:        &EventIncludeConnectivityCheckFailure[tiny.Key, keyCountingNode]{NodeID: a},
+			wantState: &StateIncludeConnectivityCheck[tiny.Key, keyCountingNode]{},
+			wantCalls: 1,
+		},
+		{
+			// the routing table computes the key once more when it adds the node
+			name:      "check succeeds",
+			ev:        &EventIncludeConnectivityCheckSuccess[tiny.Key, keyCountingNode]{NodeID: b},
+			wantState: &StateIncludeRoutingUpdated[tiny.Key, keyCountingNode]{},
+			wantCalls: 2,
+		},
+		{
+			name:      "add candidate already in the routing table",
+			ev:        &EventIncludeAddCandidate[tiny.Key, keyCountingNode]{NodeID: b},
+			wantState: &StateIncludeIdle{},
+			wantCalls: 1,
+		},
+	}
+
+	for _, s := range steps {
+		calls = 0
+		state := p.Advance(ctx, epoch, s.ev)
+		require.IsType(t, s.wantState, state, s.name)
+		require.Equal(t, s.wantCalls, calls, s.name)
+	}
+}

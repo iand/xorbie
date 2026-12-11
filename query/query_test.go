@@ -1799,3 +1799,53 @@ func TestQueryFinishedReportsCancelled(t *testing.T) {
 		})
 	}
 }
+
+// keyCountingNode is a node that counts the calls made to its Key method.
+type keyCountingNode struct {
+	tiny.Node
+	calls *int
+}
+
+func (n keyCountingNode) Key() tiny.Key {
+	*n.calls++
+	return n.Node.Key()
+}
+
+// TestQueryKeyCalls checks how many times a query computes a node's key when it is created and
+// when it handles a response, since a driver's key may be costly to compute.
+func TestQueryKeyCalls(t *testing.T) {
+	ctx := context.Background()
+	target := tiny.Key(0b00000001)
+
+	calls := 0
+	node := func(k tiny.Key) keyCountingNode {
+		return keyCountingNode{Node: tiny.NewNode(k), calls: &calls}
+	}
+	self := node(0b10000000)
+	a := node(0b00001000)
+	b := node(0b00000100)
+	c := node(0b00000010)
+	d := node(0b00000011)
+
+	// one call for self, one for each seed node to exclude self, and one to add a to the iterator
+	iter := NewClosestNodesIter[tiny.Key, keyCountingNode](target)
+	qry, err := NewFindCloserQuery[tiny.Key, keyCountingNode, coordt.NoMessage[tiny.Key, keyCountingNode]](self, coordt.ActivityID("test"), target, iter, []keyCountingNode{a, self}, DefaultQueryConfig())
+	require.NoError(t, err)
+	require.Equal(t, 4, calls)
+
+	// contacting a node computes no key
+	calls = 0
+	state := qry.Advance(ctx, epoch, &EventQueryPoll{})
+	require.IsType(t, &StateQueryFindCloser[tiny.Key, keyCountingNode]{}, state)
+	require.Equal(t, 0, calls)
+
+	// one call to find the responding node, then for each closer node one call to exclude self
+	// and one to add it to the iterator; self is excluded after its first call
+	calls = 0
+	state = qry.Advance(ctx, epoch, &EventQueryNodeResponse[tiny.Key, keyCountingNode]{
+		NodeID:      a,
+		CloserNodes: []keyCountingNode{b, c, d, self},
+	})
+	require.IsType(t, &StateQueryFindCloser[tiny.Key, keyCountingNode]{}, state)
+	require.Equal(t, 8, calls)
+}
