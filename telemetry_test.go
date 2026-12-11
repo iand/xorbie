@@ -1,6 +1,7 @@
 package xorbie
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"testing"
@@ -174,8 +175,57 @@ func TestLogAttrKey(t *testing.T) {
 	attr := logAttrKey(tiny.Key(0x2a))
 
 	require.Equal(t, "key", attr.Key)
-	require.Equal(t, slog.KindString, attr.Value.Kind())
-	require.Equal(t, "2a", attr.Value.String())
+	v := attr.Value.Resolve()
+	require.Equal(t, slog.KindString, v.Kind())
+	require.Equal(t, "2a", v.String())
+}
+
+// countingNode is a node whose String method counts its calls.
+type countingNode struct {
+	tiny.Node
+	calls *int
+}
+
+func (n countingNode) String() string {
+	*n.calls++
+	return n.Node.String()
+}
+
+// TestLogAttrsFormatOnlyWhenWritten checks that node id and key log attributes are formatted only
+// when the logger writes the record, and carry the node's string and the key's hexadecimal form
+// when it does.
+func TestLogAttrsFormatOnlyWhenWritten(t *testing.T) {
+	testCases := []struct {
+		name      string
+		level     slog.Level
+		wantCalls int
+		wantOut   string
+	}{
+		{name: "debug off", level: slog.LevelInfo, wantCalls: 0, wantOut: ""},
+		{name: "debug on", level: slog.LevelDebug, wantCalls: 1, wantOut: "level=DEBUG msg=probe node_id=2a key=2a\n"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+				Level: tc.level,
+				ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+					if a.Key == slog.TimeKey && len(groups) == 0 {
+						return slog.Attr{}
+					}
+					return a
+				},
+			}))
+
+			calls := 0
+			n := countingNode{Node: tiny.NewNode(0x2a), calls: &calls}
+			logger.Debug("probe", logAttrNodeID(n), logAttrKey(n.Key()))
+
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantOut, buf.String())
+		})
+	}
 }
 
 // TestLogAttrActivityID checks that an activity id log attribute is keyed "aid".

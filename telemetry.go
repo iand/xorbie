@@ -120,14 +120,32 @@ func registerNetworkSizeGauges(meter metric.Meter, estimate func(time.Time) (net
 	return reg, nil
 }
 
-// logAttrNodeID returns a log attribute carrying a node's identifier.
+// logAttrNodeID returns a log attribute carrying a node's identifier, formatted only when the
+// record is written.
 func logAttrNodeID[K kad.Key[K], N kad.NodeID[K]](n N) slog.Attr {
-	return slog.String("node_id", n.String())
+	return slog.Any("node_id", nodeIDLogValue[K, N]{n: n})
 }
 
-// logAttrKey returns a log attribute carrying a Kademlia key in hexadecimal form.
+// logAttrKey returns a log attribute carrying a Kademlia key in hexadecimal form, formatted only
+// when the record is written.
 func logAttrKey[K kad.Key[K]](k K) slog.Attr {
-	return slog.String("key", key.HexString(k))
+	return slog.Any("key", keyLogValue[K]{k: k})
+}
+
+type nodeIDLogValue[K kad.Key[K], N kad.NodeID[K]] struct {
+	n N
+}
+
+func (v nodeIDLogValue[K, N]) LogValue() slog.Value {
+	return slog.StringValue(v.n.String())
+}
+
+type keyLogValue[K kad.Key[K]] struct {
+	k K
+}
+
+func (v keyLogValue[K]) LogValue() slog.Value {
+	return slog.StringValue(key.HexString(v.k))
 }
 
 // logAttrActivityID returns a log attribute carrying an operation's activity id.
