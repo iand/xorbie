@@ -173,7 +173,7 @@ func (e *Estimator[K, N]) Track(now time.Time, target K, closest []N) error {
 			at:       now,
 		})
 		if len(obs) > e.cfg.MaxObservations {
-			obs = slices.Clone(obs[len(obs)-e.cfg.MaxObservations:])
+			obs = obs[:copy(obs, obs[len(obs)-e.cfg.MaxObservations:])]
 		}
 		e.obs[i] = obs
 	}

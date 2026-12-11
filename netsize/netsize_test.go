@@ -133,6 +133,77 @@ func TestEstimateRecoversNetworkSize(t *testing.T) {
 	}
 }
 
+// TestTrackKeepsNewestObservations checks that once more samples have been tracked than
+// MaxObservations, the estimate rests on the newest MaxObservations of them in the order they
+// were tracked. It compares the estimator with one that was only ever given those samples.
+func TestTrackKeepsNewestObservations(t *testing.T) {
+	testCases := []struct {
+		name    string
+		max     int
+		samples int
+	}{
+		{name: "below max", max: 5, samples: 3},
+		{name: "at max", max: 5, samples: 5},
+		{name: "one past max", max: 5, samples: 6},
+		{name: "twice max", max: 5, samples: 10},
+		{name: "many past max", max: 5, samples: 28},
+		{name: "smallest max", max: 2, samples: 7},
+	}
+
+	network := newNetwork(3, 500)
+	start := time.Now()
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(4))
+			type lookup struct {
+				at      time.Time
+				target  bit256.Key
+				closest []node
+			}
+			lookups := make([]lookup, tc.samples)
+			for i := range lookups {
+				target := randomKey(rng)
+				lookups[i] = lookup{
+					at:      start.Add(time.Duration(i) * time.Second),
+					target:  target,
+					closest: closest(network, target, 20),
+				}
+			}
+
+			cfg := DefaultConfig()
+			cfg.MaxObservations = tc.max
+			got := newEstimator(t, cfg)
+			for _, l := range lookups {
+				if err := got.Track(l.at, l.target, l.closest); err != nil {
+					t.Fatalf("Track: %v", err)
+				}
+			}
+
+			refCfg := DefaultConfig()
+			refCfg.MaxObservations = tc.samples
+			want := newEstimator(t, refCfg)
+			for _, l := range lookups[max(0, tc.samples-tc.max):] {
+				if err := want.Track(l.at, l.target, l.closest); err != nil {
+					t.Fatalf("Track: %v", err)
+				}
+			}
+
+			now := start.Add(time.Duration(tc.samples) * time.Second)
+			gotEst, gotErr := got.Estimate(now)
+			wantEst, wantErr := want.Estimate(now)
+			if gotErr != wantErr {
+				t.Fatalf("got error %v, want %v", gotErr, wantErr)
+			}
+			if gotEst != wantEst {
+				t.Errorf("got estimate %+v, want %+v", gotEst, wantEst)
+			}
+			if wantSamples := 20 * min(tc.samples, tc.max); gotEst.Samples != wantSamples {
+				t.Errorf("got %d samples, want %d", gotEst.Samples, wantSamples)
+			}
+		})
+	}
+}
+
 // TestEstimateSmallNetwork checks that a network holding fewer nodes than a lookup asks for
 // still produces an estimate.
 func TestEstimateSmallNetwork(t *testing.T) {
