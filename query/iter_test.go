@@ -1,10 +1,21 @@
 package query
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"math/rand/v2"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/kadtest"
+	"github.com/ipfs/go-libdht/kad/trie"
 	"github.com/stretchr/testify/require"
 
+	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/internal/tiny"
 )
 
@@ -57,13 +68,13 @@ func TestNodeIterAll(t *testing.T) {
 		})
 		for _, lc := range limits {
 			t.Run(kind.name+"/"+lc.name, func(t *testing.T) {
-				iter := kind.new()
+				it := kind.new()
 				for _, n := range []tiny.Node{b, d, a, c} {
-					iter.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: n})
+					it.Add(&NodeStatus[tiny.Key, tiny.Node]{NodeID: n})
 				}
 
 				var got []tiny.Node
-				for ns := range iter.All() {
+				for ns := range it.All() {
 					got = append(got, ns.NodeID)
 					if len(got) == lc.limit {
 						break
@@ -73,4 +84,118 @@ func TestNodeIterAll(t *testing.T) {
 			})
 		}
 	}
+}
+
+// sortedIter is a reference iterator that orders every node it holds by distance from the target
+// before yielding any, as ClosestNodesIter did before it walked its trie.
+type sortedIter[K kad.Key[K], N kad.NodeID[K]] struct {
+	*ClosestNodesIter[K, N]
+}
+
+func (si sortedIter[K, N]) All() iter.Seq[*NodeStatus[K, N]] {
+	return func(yield func(*NodeStatus[K, N]) bool) {
+		for _, e := range trie.Closest(si.nodes, si.target, si.nodes.Size()) {
+			if !yield(e.Data) {
+				return
+			}
+		}
+	}
+}
+
+// TestQueryWalkMatchesSortedIter drives pairs of queries in lockstep through the same random
+// sequence of responses, failures and clock steps in a simulated network. One query of each pair
+// uses ClosestNodesIter and the other the sortedIter reference. Every state the two return must be
+// equal, and each waiting state must report the earliest deadline of all the nodes the query is
+// waiting on.
+func TestQueryWalkMatchesSortedIter(t *testing.T) {
+	net := newBenchNetwork(500)
+	unreachable := func(n benchNode) bool { return n.Key()%5 == 0 }
+	errUnreachable := errors.New("unreachable")
+	type noMsg = coordt.NoMessage[kadtest.Key32, benchNode]
+
+	for seed := range uint64(100) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			ctx := context.Background()
+			rng := rand.New(rand.NewPCG(seed, 13))
+			cfg := &QueryConfig{
+				Concurrency:    1 + rng.IntN(5),
+				NumResults:     1 + rng.IntN(benchK),
+				RequestTimeout: 10 * time.Second,
+				Timeout:        2 * time.Minute,
+				Tracer:         coordt.NoopTracer(),
+			}
+			target := kadtest.Key32(rng.Uint32())
+			seeds := net.answer(benchSelf, target)
+			prefixLen := rng.IntN(9)
+			walkIter := NewClosestNodesIter[kadtest.Key32, benchNode](target)
+			refIter := sortedIter[kadtest.Key32, benchNode]{NewClosestNodesIter[kadtest.Key32, benchNode](target)}
+
+			newQuery := func(it NodeIter[kadtest.Key32, benchNode]) *Query[kadtest.Key32, benchNode, noMsg] {
+				var q *Query[kadtest.Key32, benchNode, noMsg]
+				var err error
+				if seed%3 == 0 {
+					q, err = NewCoverageQuery[kadtest.Key32, benchNode, noMsg](benchSelf, "q", target, prefixLen, it, seeds, cfg)
+				} else {
+					q, err = NewFindCloserQuery[kadtest.Key32, benchNode, noMsg](benchSelf, "q", target, it, seeds, cfg)
+				}
+				require.NoError(t, err)
+				return q
+			}
+			walk := newQuery(walkIter)
+			ref := newQuery(refIter)
+
+			now := epoch
+			var pending []benchNode
+			var ev QueryEvent = &EventQueryPoll{}
+			for step := 0; ; step++ {
+				require.Less(t, step, 100000, "query did not end")
+				want := ref.Advance(ctx, now, ev)
+				got := walk.Advance(ctx, now, ev)
+				require.Equal(t, want, got)
+
+				ev = &EventQueryPoll{}
+				switch st := got.(type) {
+				case *StateQueryFindCloser[kadtest.Key32, benchNode]:
+					pending = append(pending, st.NodeID)
+					continue
+				case *StateQueryFinished[kadtest.Key32, benchNode], *StateQueryTimeout:
+					return
+				case *StateQueryWaitingAtCapacity:
+					require.Equal(t, earliestWaiting(walkIter), st.NextDue)
+				case *StateQueryWaitingWithCapacity:
+					require.Equal(t, earliestWaiting(walkIter), st.NextDue)
+				default:
+					t.Fatalf("unexpected query state %T", st)
+				}
+
+				if r := rng.IntN(10); r < 3 || len(pending) == 0 {
+					now = now.Add(time.Duration(rng.IntN(8)) * time.Second)
+					continue
+				}
+				i := rng.IntN(len(pending))
+				n := pending[i]
+				pending = slices.Delete(pending, i, i+1)
+				switch {
+				case rng.IntN(5) == 0:
+					// the request is lost and the node never replies
+				case unreachable(n):
+					ev = &EventQueryNodeFailure[kadtest.Key32, benchNode]{NodeID: n, Error: errUnreachable}
+				default:
+					ev = &EventQueryNodeResponse[kadtest.Key32, benchNode]{NodeID: n, CloserNodes: net.answer(n, target)}
+				}
+			}
+		})
+	}
+}
+
+// earliestWaiting returns the earliest deadline among all the waiting nodes held by it, found
+// by checking every node.
+func earliestWaiting(it NodeIter[kadtest.Key32, benchNode]) time.Time {
+	var earliest time.Time
+	for ni := range it.All() {
+		if st, ok := ni.State.(*StateNodeWaiting); ok && (earliest.IsZero() || st.Deadline.Before(earliest)) {
+			earliest = st.Deadline
+		}
+	}
+	return earliest
 }

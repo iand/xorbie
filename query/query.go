@@ -505,12 +505,21 @@ func (q *Query[K, N, M]) due(now time.Time) bool {
 // earliestNodeDeadline returns the earliest request deadline among the nodes the
 // query is waiting on, or the zero time if it is waiting on none. That instant is
 // when advancing the query would next mark a node unresponsive, which is the only
-// way it can make progress without a response arriving.
+// way it can make progress without a response arriving. The walk ends once it has
+// seen as many waiting nodes as there are requests in flight.
 func (q *Query[K, N, M]) earliestNodeDeadline() time.Time {
 	var earliest time.Time
+	seen := 0
 	for ni := range q.iter.All() {
+		if seen == q.inFlight {
+			break
+		}
 		st, ok := ni.State.(*StateNodeWaiting)
-		if ok && (earliest.IsZero() || st.Deadline.Before(earliest)) {
+		if !ok {
+			continue
+		}
+		seen++
+		if earliest.IsZero() || st.Deadline.Before(earliest) {
 			earliest = st.Deadline
 		}
 	}

@@ -47,11 +47,12 @@ func (ci *ClosestNodesIter[K, N]) Find(k K) (*NodeStatus[K, N], bool) {
 }
 
 // All returns an iterator over the node information held, in order of increasing distance from
-// the target.
+// the target. The iterator walks the nodes as it yields them, so a loop that stops early costs
+// only the nodes it has seen.
 func (ci *ClosestNodesIter[K, N]) All() iter.Seq[*NodeStatus[K, N]] {
 	return func(yield func(*NodeStatus[K, N]) bool) {
-		for _, e := range trie.Closest(ci.nodes, ci.target, ci.nodes.Size()) {
-			if !yield(e.Data) {
+		for _, ns := range trie.ByDistance(ci.nodes, ci.target) {
+			if !yield(ns) {
 				return
 			}
 		}
