@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/key"
 
 	"github.com/iand/xorbie/coordt"
 )
@@ -300,10 +301,11 @@ func (b *NetworkDispatcher[K, N, M]) notifyHandler(ctx context.Context, to N, ev
 		return false
 	}
 
-	nh, ok := b.nodeHandlers[to.String()]
+	hk := handlerKey(to)
+	nh, ok := b.nodeHandlers[hk]
 	if !ok {
 		nh = NewNodeHandler(to, b.rtr, b.slots, &b.cfg, b.evictIdle)
-		b.nodeHandlers[to.String()] = nh
+		b.nodeHandlers[hk] = nh
 	}
 	return nh.Notify(ctx, ev)
 }
@@ -315,14 +317,21 @@ func (b *NetworkDispatcher[K, N, M]) evictIdle(h *NodeHandler[K, N, M]) bool {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
 
-	if b.nodeHandlers[h.self.String()] != h || !h.idle() {
+	hk := handlerKey(h.self)
+	if b.nodeHandlers[hk] != h || !h.idle() {
 		return false
 	}
 
-	delete(b.nodeHandlers, h.self.String())
+	delete(b.nodeHandlers, hk)
 	h.Close()
 
 	return true
+}
+
+// handlerKey returns the key under which the dispatcher holds the node handler for a node. It is
+// formed from the node's Kademlia key, since a node id's String form need not be cheap to compute.
+func handlerKey[K kad.Key[K], N kad.NodeID[K]](n N) string {
+	return key.HexString(n.Key())
 }
 
 // Close stops all the node handlers managed by the dispatcher and waits for their goroutines to

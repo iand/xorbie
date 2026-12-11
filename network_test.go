@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ipfs/go-libdht/kad"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
@@ -64,6 +65,55 @@ func TestNetworkDispatcherDropsRequestsBeyondNodeCapacity(t *testing.T) {
 		require.ErrorIs(t, fev.Err, ErrRequestDropped)
 		require.Equal(t, nodes[1].NodeID, fev.To)
 	}
+}
+
+// stringCountingNode is a tiny node that counts the calls made to its String method.
+type stringCountingNode struct {
+	tiny.Node
+	calls *atomic.Int64
+}
+
+func (n stringCountingNode) String() string {
+	n.calls.Add(1)
+	return n.Node.String()
+}
+
+// nilRouter answers every request immediately with no closer nodes.
+type nilRouter[N kad.NodeID[tiny.Key]] struct{}
+
+func (nilRouter[N]) SendMessage(ctx context.Context, to N, req coordt.NoMessage[tiny.Key, N], deadline time.Time) (coordt.NoMessage[tiny.Key, N], error) {
+	return req, nil
+}
+
+func (nilRouter[N]) GetClosestNodes(ctx context.Context, to N, target tiny.Key, deadline time.Time) ([]N, error) {
+	return nil, nil
+}
+
+// TestNetworkDispatcherFindsHandlersWithoutFormattingIDs checks that the dispatcher finds a
+// node's handler by the node's key, without formatting the node's id, and that repeated
+// requests to one node share a handler.
+func TestNetworkDispatcherFindsHandlersWithoutFormattingIDs(t *testing.T) {
+	ctx := kadtest.CtxShort(t)
+	calls := new(atomic.Int64)
+	a := stringCountingNode{Node: tiny.NewNode(1), calls: calls}
+	b := stringCountingNode{Node: tiny.NewNode(2), calls: calls}
+
+	cfg := DefaultNetworkConfig()
+	cfg.Logger = slog.New(slog.DiscardHandler)
+	d, err := NewNetworkDispatcher(nilRouter[stringCountingNode]{}, cfg)
+	require.NoError(t, err)
+	t.Cleanup(d.Close)
+
+	for _, to := range []stringCountingNode{a, a, b} {
+		d.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, stringCountingNode]{
+			ActivityID: "test",
+			To:         to,
+			Target:     to.Key(),
+		})
+	}
+
+	require.Equal(t, int64(0), calls.Load(), "String calls while dispatching")
+	require.Equal(t, 2, d.handlerCount())
 }
 
 // closerRouter answers every request immediately with the same closer nodes.
@@ -185,7 +235,7 @@ func (r *promptRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target
 func (b *NetworkDispatcher[K, N, M]) handlerFor(to N) *NodeHandler[K, N, M] {
 	b.nodeHandlersMu.Lock()
 	defer b.nodeHandlersMu.Unlock()
-	return b.nodeHandlers[to.String()]
+	return b.nodeHandlers[handlerKey(to)]
 }
 
 // TestNetworkDispatcherEvictsIdleNodeHandlers checks that an unused node handler is removed
