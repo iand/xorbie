@@ -287,7 +287,7 @@ func NewBootstrap[K kad.Key[K], N kad.NodeID[K]](self N, rt kad.RoutingTable[K, 
 
 // Advance advances the state of the bootstrap by attempting to advance its query if running.
 func (b *Bootstrap[K, N]) Advance(ctx context.Context, now time.Time, ev BootstrapEvent) (out BootstrapState) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "Bootstrap.Advance")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "Bootstrap.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		b.running.Store(b.qry != nil) // record whether the bootstrap is still running for metrics
@@ -385,7 +385,7 @@ func (b *Bootstrap[K, N]) startQuery(ctx context.Context, now time.Time, seeds [
 }
 
 func (b *Bootstrap[K, N]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) BootstrapState {
-	ctx, span := b.cfg.Tracer.Start(ctx, "Bootstrap.advanceQuery")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "Bootstrap.advanceQuery")
 	defer span.End()
 	state := b.qry.Advance(ctx, now, qev)
 	switch st := state.(type) {

@@ -396,7 +396,7 @@ func (c *Coordinator[K, N, M]) ID() N {
 func (c *Coordinator[K, N, M]) eventLoop(ctx context.Context) {
 	defer close(c.done)
 
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.eventLoop")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.eventLoop")
 	defer span.End()
 
 	for {
@@ -428,7 +428,7 @@ func (c *Coordinator[K, N, M]) eventLoop(ctx context.Context) {
 }
 
 func (c *Coordinator[K, N, M]) dispatchEvent(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.dispatchEvent")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.dispatchEvent")
 	if span.IsRecording() {
 		span.SetAttributes(attribute.String("event_type", fmt.Sprintf("%T", ev)))
 	}
@@ -493,7 +493,7 @@ func (c *Coordinator[K, N, M]) GetClosestNodes(ctx context.Context, k K, n int) 
 // and there are no closer nodes remaining to be contacted. [CoordinatorConfig.ReplicationFactor] is used if
 // this value is less than 1.
 func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.QueryClosest")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.QueryClosest")
 	defer span.End()
 	activityID := c.newActivityID()
 	c.cfg.Logger.Debug("starting query for closest nodes", logAttrActivityID(activityID), logAttrKey(target))
@@ -544,7 +544,7 @@ func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn co
 // and there are no closer nodes remaining to be contacted. [CoordinatorConfig.ReplicationFactor] is used if
 // this value is less than 1.
 func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.QueryMessage")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.QueryMessage")
 	defer span.End()
 	if any(msg) == nil {
 		return nil, coordt.QueryStats{}, fmt.Errorf("no message supplied for query")
@@ -592,7 +592,7 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 // strategy when the network size is not yet known. It returns when the publish has finished,
 // with the counts of what it did.
 func (c *Coordinator[K, N, M]) Publish(ctx context.Context, msg M) (coordt.PublishStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.Publish")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.Publish")
 	defer span.End()
 	stats, err := c.PublishOptimistic(ctx, msg)
 	if errors.Is(err, netsize.ErrNotEnoughData) {
@@ -605,7 +605,7 @@ func (c *Coordinator[K, N, M]) Publish(ctx context.Context, msg M) (coordt.Publi
 // that key has settled before following up by sending the message. It returns when the publish
 // has finished, with the counts of what it did.
 func (c *Coordinator[K, N, M]) PublishFollowUp(ctx context.Context, msg M) (coordt.PublishStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.PublishFollowUp")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.PublishFollowUp")
 	defer span.End()
 	if any(msg) == nil {
 		return coordt.PublishStats{}, fmt.Errorf("no message supplied for publish")
@@ -641,7 +641,7 @@ func (c *Coordinator[K, N, M]) PublishFollowUp(ctx context.Context, msg M) (coor
 // PublishStatic stores msg with the given nodes only, succeeding once quorum of them store the
 // record. It returns when the publish has finished, with the counts of what it did.
 func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes []N, quorum int) (coordt.PublishStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.PublishStatic")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.PublishStatic")
 	defer span.End()
 	if any(msg) == nil {
 		return coordt.PublishStats{}, fmt.Errorf("no message supplied for publish")
@@ -682,7 +682,7 @@ func (c *Coordinator[K, N, M]) PublishStatic(ctx context.Context, msg M, nodes [
 // until enough lookups have completed. Until then this stores nothing and returns
 // [netsize.ErrNotEnoughData], leaving the caller to fall back to [Coordinator.PublishFollowUp].
 func (c *Coordinator[K, N, M]) PublishOptimistic(ctx context.Context, msg M) (coordt.PublishStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.PublishOptimistic")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.PublishOptimistic")
 	defer span.End()
 	if any(msg) == nil {
 		return coordt.PublishStats{}, fmt.Errorf("no message supplied for publish")
@@ -725,7 +725,7 @@ func (c *Coordinator[K, N, M]) PublishOptimistic(ctx context.Context, msg M) (co
 // did, measured from start. Whether the counts it reports amount to a success is left to the
 // caller, since the number of nodes a record must reach differs by network.
 func (c *Coordinator[K, N, M]) awaitPublish(ctx context.Context, activityID coordt.ActivityID, waiter *PublishWaiter[K, N, M], start time.Time) (coordt.PublishStats, error) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.awaitPublish")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.awaitPublish")
 	defer span.End()
 
 	ev, err := c.waitForPublish(ctx, activityID, waiter)
@@ -866,7 +866,7 @@ func (c *Coordinator[K, N, M]) waitForPublish(ctx context.Context, activityID co
 // If the routing table is updated as a result of this operation an EventRoutingUpdated notification
 // is emitted on the routing notification channel.
 func (c *Coordinator[K, N, M]) AddNodes(ctx context.Context, ids []N) error {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.AddNodes")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.AddNodes")
 	defer span.End()
 
 	self := c.self.String()
@@ -890,7 +890,7 @@ func (c *Coordinator[K, N, M]) AddNodes(ctx context.Context, ids []N) error {
 // whenever the routing table holds fewer than
 // [RoutingConfig.BootstrapMinimumPopulation] nodes.
 func (c *Coordinator[K, N, M]) Bootstrap(ctx context.Context) error {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.Bootstrap")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.Bootstrap")
 	defer span.End()
 
 	c.routingBehaviour.Notify(ctx, &EventStartBootstrap[K, N]{})
@@ -901,7 +901,7 @@ func (c *Coordinator[K, N, M]) Bootstrap(ctx context.Context) error {
 // NotifyConnectivity notifies the coordinator that a node has passed a connectivity check
 // which means it is connected and supports finding closer nodes
 func (c *Coordinator[K, N, M]) NotifyConnectivity(ctx context.Context, id N) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.NotifyConnectivity")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.NotifyConnectivity")
 	defer span.End()
 
 	c.cfg.Logger.Debug("node has connectivity", logAttrNodeID(id), "source", "notify")
@@ -913,7 +913,7 @@ func (c *Coordinator[K, N, M]) NotifyConnectivity(ctx context.Context, id N) {
 // NotifyNonConnectivity notifies the coordinator that a node has failed a connectivity check
 // which means it is not connected and/or it doesn't support finding closer nodes
 func (c *Coordinator[K, N, M]) NotifyNonConnectivity(ctx context.Context, id N) {
-	ctx, span := c.tele.Tracer.Start(ctx, "Coordinator.NotifyNonConnectivity")
+	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.NotifyNonConnectivity")
 	defer span.End()
 
 	c.cfg.Logger.Debug("node has no connectivity", logAttrNodeID(id), "source", "notify")

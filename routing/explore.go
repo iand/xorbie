@@ -242,7 +242,7 @@ func NewExplore[K kad.Key[K], N kad.NodeID[K]](self N, rt RoutingTableCpl[K, N],
 
 // Advance advances the state of the explore by attempting to advance its query if running.
 func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEvent) (out ExploreState) {
-	ctx, span := e.cfg.Tracer.Start(ctx, "Explore.Advance")
+	ctx, span := coordt.StartSpan(ctx, e.cfg.Tracer, "Explore.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		e.running.Store(e.qry != nil)
@@ -321,7 +321,7 @@ func (e *Explore[K, N]) Advance(ctx context.Context, now time.Time, ev ExploreEv
 }
 
 func (e *Explore[K, N]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) ExploreState {
-	ctx, span := e.cfg.Tracer.Start(ctx, "Explore.advanceQuery")
+	ctx, span := coordt.StartSpan(ctx, e.cfg.Tracer, "Explore.advanceQuery")
 	defer span.End()
 
 	state := e.qry.Advance(ctx, now, qev)

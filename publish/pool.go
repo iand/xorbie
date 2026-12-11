@@ -148,7 +148,7 @@ func NewPool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, cfg 
 // active, an active publish is polled, and the first instruction any of them produces is returned.
 // An event not addressed to a publish, such as [EventPoolPoll], goes straight to that walk.
 func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent) (out PoolState) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.Advance")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "Pool.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		coordt.SetOutEvent(span, out)
@@ -242,7 +242,7 @@ func (p *Pool[K, N, M]) recordDue(due time.Time) {
 // entry and the event to deliver to it. All three results are nil when no publish matches the
 // event, either because it carries an unknown activity id or because it is not a per-publish event.
 func (p *Pool[K, N, M]) handleEvent(ctx context.Context, ev PoolEvent) (target *pubEntry[K, N], out PublishEvent, fail PoolState) {
-	_, span := p.cfg.Tracer.Start(ctx, "Pool.handleEvent")
+	_, span := coordt.StartSpan(ctx, p.cfg.Tracer, "Pool.handleEvent")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		coordt.SetOutEvent(span, out)
@@ -337,7 +337,7 @@ func (p *Pool[K, N, M]) startFailure(activityID coordt.ActivityID, err error) *S
 // [PoolState]. The boolean reports whether that state is one the pool should return; when it
 // is false the publish produced no instruction and the returned state is nil.
 func (p *Pool[K, N, M]) advancePublish(ctx context.Context, now time.Time, e *pubEntry[K, N], bev PublishEvent) (PoolState, bool) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.advancePublish")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "Pool.advancePublish")
 	coordt.SetInEvent(span, bev)
 	defer span.End()
 

@@ -231,7 +231,7 @@ func NewQueryBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](se
 // stopping, or updating queries. It also queues events for later processing and
 // triggers the advancement of the query pool if applicable.
 func (p *QueryBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.Notify")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "QueryBehaviour.Notify")
 	defer span.End()
 
 	if !p.inbound.enqueue(CtxEvent[BehaviourEvent]{Ctx: ctx, Event: ev}) {
@@ -295,7 +295,7 @@ func (p *QueryBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourEve
 	p.performMu.Lock()
 	defer p.performMu.Unlock()
 
-	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.Perform")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "QueryBehaviour.Perform")
 	defer span.End()
 
 	defer func() { p.updateReadyStatus(performed) }()
@@ -345,7 +345,7 @@ func (p *QueryBehaviour[K, N, M]) nextPendingInbound() (CtxEvent[BehaviourEvent]
 }
 
 func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (BehaviourEvent, bool) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.performNextInbound")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "QueryBehaviour.performNextInbound")
 	defer span.End()
 	pev, ok := p.nextPendingInbound()
 	if !ok {
@@ -484,7 +484,7 @@ func (p *QueryBehaviour[K, N, M]) updateReadyStatus(performed bool) {
 // there is work to be performed. Also notifies waiters of query completion or
 // progress.
 func (p *QueryBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time, ev query.PoolEvent) (out BehaviourEvent, term bool) {
-	ctx, span := p.cfg.Tracer.Start(ctx, "QueryBehaviour.advancePool")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "QueryBehaviour.advancePool")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		coordt.SetOutEvent(span, out)

@@ -557,7 +557,7 @@ func ComposeRoutingBehaviour[K kad.Key[K], N kad.NodeID[K]](
 }
 
 func (r *RoutingBehaviour[K, N]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.Notify")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.Notify")
 	defer span.End()
 
 	// No routing event has a caller waiting on it, so a drop needs no report beyond the
@@ -585,7 +585,7 @@ func (r *RoutingBehaviour[K, N]) Perform(ctx context.Context) (out BehaviourEven
 	r.performMu.Lock()
 	defer r.performMu.Unlock()
 
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.Perform")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.Perform")
 	defer span.End()
 
 	defer func() { r.updateReadyStatus(performed) }()
@@ -676,7 +676,7 @@ func (r *RoutingBehaviour[K, N]) performNextInbound() (BehaviourEvent, bool) {
 	// every state machine advanced for this event sees the same instant
 	now := time.Now()
 
-	ctx, span := r.cfg.Tracer.Start(pev.Ctx, "RoutingBehaviour.performNextInbound")
+	ctx, span := coordt.StartSpan(pev.Ctx, r.cfg.Tracer, "RoutingBehaviour.performNextInbound")
 	defer span.End()
 
 	switch ev := pev.Event.(type) {
@@ -898,7 +898,7 @@ func (r *RoutingBehaviour[K, N]) pollChildren(ctx context.Context) {
 }
 
 func (r *RoutingBehaviour[K, N]) advanceBootstrap(ctx context.Context, now time.Time, ev routing.BootstrapEvent) (BehaviourEvent, bool) {
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.advanceBootstrap")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.advanceBootstrap")
 	defer span.End()
 	bstate := r.bootstrap.Advance(ctx, now, ev)
 	switch st := bstate.(type) {
@@ -947,7 +947,7 @@ func (r *RoutingBehaviour[K, N]) advanceBootstrap(ctx context.Context, now time.
 }
 
 func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Time, ev routing.IncludeEvent) (BehaviourEvent, bool) {
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.advanceInclude")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.advanceInclude")
 	defer span.End()
 
 	istate := r.include.Advance(ctx, now, ev)
@@ -1003,7 +1003,7 @@ func (r *RoutingBehaviour[K, N]) advanceInclude(ctx context.Context, now time.Ti
 }
 
 func (r *RoutingBehaviour[K, N]) advanceProbe(ctx context.Context, now time.Time, ev routing.ProbeEvent) (BehaviourEvent, bool) {
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.advanceProbe")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.advanceProbe")
 	defer span.End()
 	st := r.probe.Advance(ctx, now, ev)
 	switch st := st.(type) {
@@ -1056,7 +1056,7 @@ func (r *RoutingBehaviour[K, N]) advanceExplore(ctx context.Context, now time.Ti
 		return nil, false
 	}
 
-	ctx, span := r.cfg.Tracer.Start(ctx, "RoutingBehaviour.advanceExplore")
+	ctx, span := coordt.StartSpan(ctx, r.cfg.Tracer, "RoutingBehaviour.advanceExplore")
 	defer span.End()
 	bstate := r.explore.Advance(ctx, now, ev)
 	switch st := bstate.(type) {

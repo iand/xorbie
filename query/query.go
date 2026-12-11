@@ -292,7 +292,7 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 }
 
 func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEvent) (out QueryState) {
-	_, span := q.cfg.Tracer.Start(ctx, "Query.Advance")
+	_, span := coordt.StartSpan(ctx, q.cfg.Tracer, "Query.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		switch out.(type) {

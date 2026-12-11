@@ -178,7 +178,7 @@ func NewStatic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](activityID
 
 // Advance advances the state of the [Static] [Publish] state machine.
 func (f *Static[K, N, M]) Advance(ctx context.Context, now time.Time, ev PublishEvent) (out PublishState) {
-	_, span := f.cfg.Tracer.Start(ctx, "Static.Advance")
+	_, span := coordt.StartSpan(ctx, f.cfg.Tracer, "Static.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		if span.IsRecording() {

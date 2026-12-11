@@ -1,6 +1,7 @@
 package coordt
 
 import (
+	"context"
 	"reflect"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -25,6 +26,16 @@ func AttrInEvent(t any) attribute.KeyValue {
 func AttrOutEvent(t any) attribute.KeyValue {
 	return attribute.String(AttrKeyOutEvent, typeName(t))
 }
+
+// StartSpan starts a span named name with tracer, or returns ctx unchanged and a span that records nothing when tracer is the no-op tracer.
+func StartSpan(ctx context.Context, tracer trace.Tracer, name string) (context.Context, trace.Span) {
+	if _, ok := tracer.(tracenoop.Tracer); ok {
+		return ctx, noopSpan
+	}
+	return tracer.Start(ctx, name)
+}
+
+var noopSpan trace.Span = tracenoop.Span{}
 
 // SetInEvent records the type of the event supplied to a state machine on span when span is recording.
 func SetInEvent(span trace.Span, ev any) {

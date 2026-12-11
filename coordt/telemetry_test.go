@@ -1,10 +1,29 @@
 package coordt
 
 import (
+	"context"
 	"testing"
 
 	"github.com/ipfs/go-libdht/kad/kadtest"
 )
+
+// TestStartSpanNoopDoesNotAllocate checks that starting a span with the no-op tracer allocates
+// nothing and leaves the context unchanged.
+func TestStartSpanNoopDoesNotAllocate(t *testing.T) {
+	tracer := NoopTracer()
+	ctx := context.Background()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		got, span := StartSpan(ctx, tracer, "test")
+		span.End()
+		if got != ctx {
+			t.Fatal("context was replaced")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("StartSpan allocated %v times per call, want 0", allocs)
+	}
+}
 
 type testEvent struct{}
 

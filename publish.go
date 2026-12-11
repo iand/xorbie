@@ -390,7 +390,7 @@ func (b *PublishBehaviour[K, N, M]) Ready() <-chan struct{} {
 }
 
 func (b *PublishBehaviour[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.Notify")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "PublishBehaviour.Notify")
 	defer span.End()
 
 	if !b.inbound.enqueue(CtxEvent[BehaviourEvent]{Ctx: ctx, Event: ev}) {
@@ -437,7 +437,7 @@ func (b *PublishBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourE
 	b.performMu.Lock()
 	defer b.performMu.Unlock()
 
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.Perform")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "PublishBehaviour.Perform")
 	defer span.End()
 
 	defer func() { b.updateReadyStatus(performed) }()
@@ -548,7 +548,7 @@ func (b *PublishBehaviour[K, N, M]) updateReadyStatus(performed bool) {
 }
 
 func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (BehaviourEvent, bool) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.performNextInbound")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "PublishBehaviour.performNextInbound")
 	defer span.End()
 	pev, ok := b.nextPendingInbound()
 	if !ok {
@@ -731,7 +731,7 @@ func (b *PublishBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Beh
 }
 
 func (b *PublishBehaviour[K, N, M]) advancePool(ctx context.Context, now time.Time, ev publish.PoolEvent) (out BehaviourEvent, term bool) {
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advancePool")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "PublishBehaviour.advancePool")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		coordt.SetOutEvent(span, out)
@@ -914,7 +914,7 @@ func (b *PublishBehaviour[K, N, M]) advanceSurvey(ctx context.Context, now time.
 		return nil, false
 	}
 
-	ctx, span := b.cfg.Tracer.Start(ctx, "PublishBehaviour.advanceSurvey")
+	ctx, span := coordt.StartSpan(ctx, b.cfg.Tracer, "PublishBehaviour.advanceSurvey")
 	defer span.End()
 
 	state := b.survey.Advance(ctx, now, ev)

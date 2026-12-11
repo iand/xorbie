@@ -170,7 +170,7 @@ func (rp *Region[K, N, M]) Handles(childID coordt.ActivityID) bool {
 
 // Advance advances the state of the publish state machine.
 func (rp *Region[K, N, M]) Advance(ctx context.Context, now time.Time, ev RegionEvent) (out RegionState) {
-	ctx, span := rp.cfg.Tracer.Start(ctx, "RegionPublish.Advance")
+	ctx, span := coordt.StartSpan(ctx, rp.cfg.Tracer, "RegionPublish.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		if span.IsRecording() {

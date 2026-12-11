@@ -253,7 +253,7 @@ func (b *NetworkDispatcher[K, N, M]) handlerCount() int {
 // back to whoever asked for it as an ordinary failure, since blocking here would stop the
 // event loop that is the only thing able to drain the handler.
 func (b *NetworkDispatcher[K, N, M]) Notify(ctx context.Context, ev BehaviourEvent) {
-	ctx, span := b.tracer.Start(ctx, "NetworkDispatcher.Notify")
+	ctx, span := coordt.StartSpan(ctx, b.tracer, "NetworkDispatcher.Notify")
 	defer span.End()
 
 	switch ev := ev.(type) {
@@ -436,7 +436,7 @@ func (h *NodeHandler[K, N, M]) idle() bool {
 // Notify accepts a request to be sent to the handler's node, reporting whether capacity was
 // available for it. It does not block.
 func (h *NodeHandler[K, N, M]) Notify(ctx context.Context, ev NodeHandlerRequest) bool {
-	ctx, span := h.tracer.Start(ctx, "NodeHandler.Notify")
+	ctx, span := coordt.StartSpan(ctx, h.tracer, "NodeHandler.Notify")
 	defer span.End()
 
 	if !h.slots.acquire() {

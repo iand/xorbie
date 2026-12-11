@@ -118,7 +118,7 @@ func NewPool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, cfg 
 // deadline is reached or it is paused or resumed, since until then it would report the same
 // state; it still counts towards the queries in flight.
 func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent) PoolState {
-	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.Advance")
+	ctx, span := coordt.StartSpan(ctx, p.cfg.Tracer, "Pool.Advance")
 	defer span.End()
 
 	// reset the in flight counter so it can be calculated as the queries are advanced

@@ -343,7 +343,7 @@ func oldestRegionAge(regions []prefix.Region, now time.Time) int64 {
 // Advance advances the state of the survey, starting a survey for the next due region when none is
 // running and otherwise advancing the running coverage query.
 func (s *Survey[K, N]) Advance(ctx context.Context, now time.Time, ev SurveyEvent) (out SurveyState) {
-	ctx, span := s.cfg.Tracer.Start(ctx, "Survey.Advance")
+	ctx, span := coordt.StartSpan(ctx, s.cfg.Tracer, "Survey.Advance")
 	coordt.SetInEvent(span, ev)
 	defer func() {
 		s.running.Store(s.qry != nil)
@@ -451,7 +451,7 @@ func (s *Survey[K, N]) startSurvey(ctx context.Context, now time.Time, region bi
 }
 
 func (s *Survey[K, N]) advanceQuery(ctx context.Context, now time.Time, qev query.QueryEvent) SurveyState {
-	ctx, span := s.cfg.Tracer.Start(ctx, "Survey.advanceQuery")
+	ctx, span := coordt.StartSpan(ctx, s.cfg.Tracer, "Survey.advanceQuery")
 	defer span.End()
 
 	region := s.prefix
