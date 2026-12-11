@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/key"
 	"go.opentelemetry.io/otel/trace"
 	"gonum.org/v1/gonum/mathext"
 
@@ -198,12 +200,9 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// abandoned, as a fraction of the width of the keyspace
 	setThreshold float64
 
-	// found holds every node discovered so far with its distance from the target, ordered by
-	// that distance
-	found []foundNode[N]
-
-	// seen records which nodes are already in found, keyed by the string form of the node
-	seen map[string]struct{}
+	// found holds every node discovered so far with its key and distance from the target, ordered
+	// by that distance
+	found []foundNode[K, N]
 
 	// nextDue is the time the walk could next make progress, as reported by the query during
 	// the current call to Advance. It is recalculated on each call.
@@ -224,12 +223,13 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// failErr is the error the operation failed with, nil until it fails
 	failErr error
 
-	// todo holds the nodes that have yet to be asked to store the record
-	todo map[string]N
+	// todo holds the nodes that have yet to be asked to store the record, in the order they are to
+	// be asked
+	todo []storeNode[K, N]
 
 	// waiting holds the nodes that have been asked to store the record but have yet to reply,
 	// each with the deadline its request expires at
-	waiting map[string]storeWait[N]
+	waiting []storeNode[K, N]
 
 	// contacted holds every node asked to store the record, in the order they were asked
 	contacted []N
@@ -244,11 +244,24 @@ type Optimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	tracer trace.Tracer
 }
 
-// A foundNode is a node the walk has discovered, held with its distance from the target so that
-// the distance is measured once rather than on every comparison.
-type foundNode[N any] struct {
+// A foundNode is a node the walk has discovered, held with its key and its distance from the
+// target so that neither is computed again. A node is identified by its key, so that nodes can be
+// compared without formatting their ids.
+type foundNode[K, N any] struct {
 	node     N
+	key      K
 	distance float64
+
+	// queued records whether the node has been queued to be asked to store the record
+	queued bool
+}
+
+// A storeNode is a node to be asked, or already asked, to store the record, with the deadline its
+// request expires at once it has been sent.
+type storeNode[K, N any] struct {
+	node     N
+	key      K
+	deadline time.Time
 }
 
 // NewOptimistic creates a state machine that publishes msg to nodes close to the target it is
@@ -286,9 +299,6 @@ func NewOptimistic[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N
 		seeds:               seeds,
 		individualThreshold: individual,
 		setThreshold:        set,
-		seen:                map[string]struct{}{},
-		todo:                map[string]N{},
-		waiting:             map[string]storeWait[N]{},
 		failed: map[string]struct {
 			Node N
 			Err  error
@@ -369,9 +379,9 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 			}
 		}
 	case *EventPublishStoreRecordSuccess[K, N, M]:
-		delete(o.waiting, ev.NodeID.String())
+		o.settle(ev.NodeID.Key())
 	case *EventPublishStoreRecordFailure[K, N, M]:
-		delete(o.waiting, ev.NodeID.String())
+		o.settle(ev.NodeID.Key())
 		o.failNode(ev.NodeID, ev.Error)
 	case *EventPublishPoll:
 		if o.qry != nil {
@@ -399,23 +409,27 @@ func (o *Optimistic[K, N, M]) Advance(ctx context.Context, now time.Time, ev Pub
 
 	// A store request whose deadline passes counts the node as failed, so a node that never
 	// answers does not hold the operation open.
-	for k, w := range o.waiting {
+	pending := o.waiting[:0]
+	for _, w := range o.waiting {
 		if now.After(w.deadline) {
-			delete(o.waiting, k)
 			o.failNode(w.node, fmt.Errorf("store record at node %v: %w", w.node, ErrTimeout))
+			continue
 		}
+		pending = append(pending, w)
 	}
+	o.waiting = pending
 
-	for k, n := range o.todo {
-		delete(o.todo, k)
-		deadline := earlier(now.Add(o.cfg.RequestTimeout), o.deadline)
-		o.waiting[k] = storeWait[N]{node: n, deadline: deadline}
-		o.contacted = append(o.contacted, n)
+	if len(o.todo) > 0 {
+		s := o.todo[0]
+		o.todo = o.todo[1:]
+		s.deadline = earlier(now.Add(o.cfg.RequestTimeout), o.deadline)
+		o.waiting = append(o.waiting, s)
+		o.contacted = append(o.contacted, s.node)
 		return &StatePublishStoreRecord[K, N, M]{
 			ActivityID: o.activityID,
-			NodeID:     n,
+			NodeID:     s.node,
 			Message:    o.msg,
-			Deadline:   deadline,
+			Deadline:   s.deadline,
 		}
 	}
 
@@ -479,30 +493,44 @@ func (o *Optimistic[K, N, M]) endQuery(stats query.QueryStats) {
 }
 
 // discover records the nodes as having been found by the walk, queueing a store for any that
-// falls within the individual threshold. Nodes already seen are ignored.
+// falls within the individual threshold. Nodes already found are ignored.
 func (o *Optimistic[K, N, M]) discover(nodes []N) {
 	for _, n := range nodes {
-		key := n.String()
-		if _, ok := o.seen[key]; ok {
+		k := n.Key()
+		distance := netsize.NormedDistance(o.target, k)
+		i, ok := o.find(k, distance)
+		if ok {
 			continue
 		}
-		o.seen[key] = struct{}{}
 
-		distance := netsize.NormedDistance(o.target, n.Key())
-		o.found = append(o.found, foundNode[N]{node: n, distance: distance})
-
+		f := foundNode[K, N]{node: n, key: k, distance: distance}
 		if distance < o.individualThreshold {
-			o.todo[key] = n
+			f.queued = true
+			o.todo = append(o.todo, storeNode[K, N]{node: n, key: k})
+		}
+		o.found = slices.Insert(o.found, i, f)
+	}
+}
+
+// find returns the index in found of the node with key k at distance from the target and true,
+// or the index at which such a node would be inserted and false. NormedDistance keeps only the
+// leading bits of a distance, so different keys can share a distance and are told apart by key.
+func (o *Optimistic[K, N, M]) find(k K, distance float64) (int, bool) {
+	i, _ := slices.BinarySearchFunc(o.found, distance, func(f foundNode[K, N], d float64) int {
+		return cmp.Compare(f.distance, d)
+	})
+	for ; i < len(o.found) && o.found[i].distance == distance; i++ {
+		if key.Equal(o.found[i].key, k) {
+			return i, true
 		}
 	}
+	return i, false
+}
 
-	slices.SortFunc(o.found, func(a, b foundNode[N]) int {
-		if a.distance < b.distance {
-			return -1
-		} else if a.distance > b.distance {
-			return 1
-		}
-		return 0
+// settle removes the node with key k from the nodes waiting to reply to a store request.
+func (o *Optimistic[K, N, M]) settle(k K) {
+	o.waiting = slices.DeleteFunc(o.waiting, func(w storeNode[K, N]) bool {
+		return key.Equal(w.key, k)
 	})
 }
 
@@ -531,18 +559,13 @@ func (o *Optimistic[K, N, M]) endWalk() {
 	o.walking = false
 
 	limit := min(o.cfg.ReplicationFactor, len(o.found))
-	for _, f := range o.found[:limit] {
-		key := f.node.String()
-		if _, ok := o.waiting[key]; ok {
+	for i := range o.found[:limit] {
+		f := &o.found[i]
+		if f.queued {
 			continue
 		}
-		if _, ok := o.failed[key]; ok {
-			continue
-		}
-		if slices.ContainsFunc(o.contacted, func(n N) bool { return n.String() == key }) {
-			continue
-		}
-		o.todo[key] = f.node
+		f.queued = true
+		o.todo = append(o.todo, storeNode[K, N]{node: f.node, key: f.key})
 	}
 }
 

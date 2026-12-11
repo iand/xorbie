@@ -5,10 +5,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/kadtest"
+	"github.com/ipfs/go-libdht/kad/key/bit256"
 	"github.com/stretchr/testify/require"
 	"gonum.org/v1/gonum/mathext"
 
 	"github.com/iand/xorbie/internal/tiny"
+	"github.com/iand/xorbie/netsize"
 )
 
 func TestOptimisticConfigValidate(t *testing.T) {
@@ -432,6 +436,187 @@ func TestOptimisticStoreRequestTimesOut(t *testing.T) {
 	require.ElementsMatch(t, []tiny.Node{a, b}, fState.Contacted)
 	require.ErrorIs(t, fState.Errors[second.String()].Err, ErrTimeout)
 }
+
+// TestOptimisticAsksEachNodeOnce checks that a node reported more than once, a node already asked
+// during the walk and a store reply from a node that was never asked do not lead to a node being
+// asked twice, and that the nodes are asked in the order they were queued.
+func TestOptimisticAsksEachNodeOnce(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	// At a replication factor of 2 in a network of 64 the individual threshold is a little over
+	// two keys wide and the set threshold a little over fifteen.
+	target := tiny.Key(0)
+	seed := tiny.NewNode(40)
+	near := tiny.NewNode(2)
+	a := tiny.NewNode(4)
+	other := tiny.NewNode(100)
+
+	sm := newOptimisticTest(t, 64, 2, seed)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// the seed reports near twice; near is inside the individual threshold but the set threshold
+	// is not met, so the walk moves on to near and the store with near follows
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      seed,
+		CloserNodes: []tiny.Node{near, near},
+	})
+	require.Equal(t, near, state.(*StatePublishFindCloser[tiny.Key, tiny.Node]).NodeID)
+	require.Len(t, sm.found, 2)
+
+	state = sm.Advance(ctx, now, &EventPublishPoll{})
+	require.Equal(t, near, state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+
+	// a reply from a node that was never asked changes nothing
+	state = sm.Advance(ctx, now, &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: other})
+	require.IsType(t, &StatePublishWaiting{}, state)
+	require.Len(t, sm.waiting, 1)
+
+	state = sm.Advance(ctx, now, &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: near})
+	require.IsType(t, &StatePublishWaiting{}, state)
+	require.Empty(t, sm.waiting)
+
+	// near reports itself again and a; the two closest now meet the set threshold, so the walk is
+	// abandoned and only a, the one of the two not yet asked, is asked
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      near,
+		CloserNodes: []tiny.Node{a, near},
+	})
+	require.False(t, sm.walking)
+	require.Equal(t, a, state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message]).NodeID)
+
+	state = sm.Advance(ctx, now, &EventPublishStoreRecordSuccess[tiny.Key, tiny.Node, tiny.Message]{NodeID: a})
+	fState, ok := state.(*StatePublishFinished[tiny.Key, tiny.Node])
+	require.True(t, ok, "state is %T", state)
+	require.Equal(t, []tiny.Node{near, a}, fState.Contacted)
+	require.Empty(t, fState.Errors)
+}
+
+// TestOptimisticAsksClosestInOrder checks that, when the walk is abandoned, the nodes inside the
+// individual threshold are asked first in the order they were found and the rest of the closest
+// nodes follow in order of distance.
+func TestOptimisticAsksClosestInOrder(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	// At a replication factor of 3 in a network of 64 the individual threshold is about four keys
+	// wide and the set threshold about twenty.
+	target := tiny.Key(0)
+	seed := tiny.NewNode(100)
+	n3 := tiny.NewNode(3)
+	n1 := tiny.NewNode(1)
+	n12 := tiny.NewNode(12)
+	n9 := tiny.NewNode(9)
+
+	sm := newOptimisticTest(t, 64, 3, seed)
+	require.Greater(t, sm.individualThreshold, 3.0/256)
+	require.Less(t, sm.individualThreshold, 9.0/256)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, tiny.Node]{Target: target})
+	require.IsType(t, &StatePublishFindCloser[tiny.Key, tiny.Node]{}, state)
+
+	// n3 and n1 are inside the individual threshold and queued as found; n9 and n12 are not
+	state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, tiny.Node]{
+		NodeID:      seed,
+		CloserNodes: []tiny.Node{n3, n12, n1, n9},
+	})
+	require.False(t, sm.walking)
+
+	var asked []tiny.Node
+	for {
+		st, ok := state.(*StatePublishStoreRecord[tiny.Key, tiny.Node, tiny.Message])
+		if !ok {
+			break
+		}
+		asked = append(asked, st.NodeID)
+		state = sm.Advance(ctx, now, &EventPublishPoll{})
+	}
+	require.Equal(t, []tiny.Node{n3, n1, n9}, asked)
+}
+
+// TestOptimisticTellsApartKeysAtTheSameDistance checks that two nodes whose keys differ only past
+// the bits a normed distance keeps are both kept, and that a node reported again is not.
+func TestOptimisticTellsApartKeysAtTheSameDistance(t *testing.T) {
+	ctx := context.Background()
+
+	type node = *kadtest.ID[bit256.Key]
+
+	var ka, kb [bit256.KeyLen]byte
+	ka[bit256.KeyLen-1] = 1
+	kb[bit256.KeyLen-1] = 2
+	a := kadtest.NewID(bit256.NewKeyFromArray(ka))
+	b := kadtest.NewID(bit256.NewKeyFromArray(kb))
+	target := bit256.ZeroKey()
+	require.Equal(t, netsize.NormedDistance(target, a.Key()), netsize.NormedDistance(target, b.Key()))
+
+	sm, err := NewOptimistic(kadtest.NewID(target), testActivityID, testMsg[bit256.Key, node]{target: target}, []node{a, b, a}, 64, nil)
+	require.NoError(t, err)
+
+	sm.Advance(ctx, epoch, &EventPublishStart[bit256.Key, node]{Target: target})
+	require.Len(t, sm.found, 2)
+}
+
+// stringCountingNode is a node that counts the calls made to its String method.
+type stringCountingNode struct {
+	tiny.Node
+	calls *int
+}
+
+func (n stringCountingNode) String() string {
+	*n.calls++
+	return n.Node.String()
+}
+
+// TestOptimisticDoesNotFormatNodesThatStore checks that a publish in which every node stores the
+// record never formats a node id, since a driver's string form may be costly to produce.
+func TestOptimisticDoesNotFormatNodesThatStore(t *testing.T) {
+	ctx := context.Background()
+	now := epoch
+
+	calls := 0
+	node := func(k tiny.Key) stringCountingNode {
+		return stringCountingNode{Node: tiny.NewNode(k), calls: &calls}
+	}
+	target := tiny.Key(0)
+	seed := node(40)
+	near := node(2)
+	a := node(4)
+
+	cfg := DefaultOptimisticConfig()
+	cfg.ReplicationFactor = 2
+	cfg.RequestConcurrency = 1
+	sm, err := NewOptimistic(node(0), testActivityID, testMsg[tiny.Key, stringCountingNode]{target: target}, []stringCountingNode{seed}, 64, cfg)
+	require.NoError(t, err)
+
+	state := sm.Advance(ctx, now, &EventPublishStart[tiny.Key, stringCountingNode]{Target: target})
+	for {
+		switch st := state.(type) {
+		case *StatePublishFindCloser[tiny.Key, stringCountingNode]:
+			closer := map[tiny.Key][]stringCountingNode{40: {near}, 2: {a, near}}[st.NodeID.Key()]
+			state = sm.Advance(ctx, now, &EventPublishNodeResponse[tiny.Key, stringCountingNode]{NodeID: st.NodeID, CloserNodes: closer})
+		case *StatePublishStoreRecord[tiny.Key, stringCountingNode, testMsg[tiny.Key, stringCountingNode]]:
+			state = sm.Advance(ctx, now, &EventPublishStoreRecordSuccess[tiny.Key, stringCountingNode, testMsg[tiny.Key, stringCountingNode]]{NodeID: st.NodeID})
+		case *StatePublishWaiting:
+			state = sm.Advance(ctx, now, &EventPublishPoll{})
+		case *StatePublishFinished[tiny.Key, stringCountingNode]:
+			require.Len(t, st.Contacted, 2)
+			require.Zero(t, calls)
+			return
+		default:
+			t.Fatalf("unexpected state %T", st)
+		}
+	}
+}
+
+// testMsg is a record message for any key and node type.
+type testMsg[K kad.Key[K], N any] struct {
+	target K
+}
+
+func (m testMsg[K, N]) Target() K        { return m.target }
+func (m testMsg[K, N]) CloserNodes() []N { return nil }
 
 // TestOptimisticStatesCarryDeadline checks that the find closer and store record states each report
 // the deadline the request should complete by.
