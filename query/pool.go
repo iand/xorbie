@@ -113,7 +113,10 @@ func NewPool[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, cfg 
 	}, nil
 }
 
-// Advance advances the state of the pool by attempting to advance one of its queries
+// Advance advances the state of the pool by attempting to advance one of its queries. A query
+// whose last advance reported a waiting state is not advanced again until its next due time or
+// deadline is reached or it is paused or resumed, since until then it would report the same
+// state; it still counts towards the queries in flight.
 func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent) PoolState {
 	ctx, span := p.cfg.Tracer.Start(ctx, "Pool.Advance")
 	defer span.End()
@@ -182,9 +185,13 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 			continue
 		}
 
-		state, terminal := p.advanceQuery(ctx, now, qry, &EventQueryPoll{})
-		if terminal {
-			return state
+		if qry.due(now) {
+			state, terminal := p.advanceQuery(ctx, now, qry, &EventQueryPoll{})
+			if terminal {
+				return state
+			}
+		} else if !qry.idle() {
+			p.queriesInFlight++
 		}
 
 		// check if we have the maximum number of queries in flight
@@ -277,6 +284,7 @@ func (p *Pool[K, N, M]) Pause(activityID coordt.ActivityID) bool {
 		return false
 	}
 	qry.paused = true
+	qry.waiting = false
 	return true
 }
 
@@ -288,6 +296,7 @@ func (p *Pool[K, N, M]) Resume(activityID coordt.ActivityID) bool {
 		return false
 	}
 	qry.paused = false
+	qry.waiting = false
 	return true
 }
 

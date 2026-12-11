@@ -200,6 +200,10 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 
 	// paused prevents the query from sending new requests.
 	paused bool
+
+	// waiting records that the last advance reported a waiting state, which a poll repeats
+	// until nextDue or deadline is reached or the query is paused or resumed.
+	waiting bool
 }
 
 // NewFindCloserQuery creates a query that asks each node it contacts for the nodes that node
@@ -289,6 +293,12 @@ func NewQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, id 
 func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEvent) (out QueryState) {
 	ctx, span := q.cfg.Tracer.Start(ctx, "Query.Advance", trace.WithAttributes(coordt.AttrInEvent(ev)))
 	defer func() {
+		switch out.(type) {
+		case *StateQueryWaitingAtCapacity, *StateQueryWaitingWithCapacity:
+			q.waiting = true
+		default:
+			q.waiting = false
+		}
 		span.SetAttributes(coordt.AttrOutEvent(out))
 		span.End()
 	}()
@@ -485,6 +495,16 @@ func (q *Query[K, N, M]) timeoutState() *StateQueryTimeout {
 
 func (q *Query[K, N, M]) idle() bool {
 	return q.paused && q.inFlight == 0
+}
+
+func (q *Query[K, N, M]) due(now time.Time) bool {
+	if !q.waiting {
+		return true
+	}
+	if !q.nextDue.IsZero() && !now.Before(q.nextDue) {
+		return true
+	}
+	return !q.deadline.IsZero() && now.After(q.deadline)
 }
 
 // earliestNodeDeadline returns the earliest request deadline among the nodes the

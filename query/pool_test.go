@@ -2,11 +2,18 @@ package query
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/ipfs/go-libdht/kad/kadtest"
 	"github.com/ipfs/go-libdht/kad/key"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/internal/tiny"
@@ -694,6 +701,262 @@ func TestPoolAddQueryFailure(t *testing.T) {
 			// the first query is still running
 			_, ok := p.Stats(activityID)
 			require.True(t, ok)
+		})
+	}
+}
+
+// advanceCounter counts the query advances a pool makes through the spans each advance starts.
+type advanceCounter struct {
+	recorder *tracetest.SpanRecorder
+	seen     int
+}
+
+func newAdvanceCounter(t *testing.T, cfg *PoolConfig) *advanceCounter {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
+	cfg.Tracer = tp.Tracer("")
+	return &advanceCounter{recorder: recorder}
+}
+
+// since returns the number of query advances made since it was last called.
+func (c *advanceCounter) since() int {
+	n := 0
+	for _, s := range c.recorder.Ended() {
+		if s.Name() == "Query.Advance" {
+			n++
+		}
+	}
+	d := n - c.seen
+	c.seen = n
+	return d
+}
+
+// TestPoolAdvancesOnlyQueriesThatCanProgress checks that the pool advances a query that has just
+// sent a request or has been given an event, and leaves a query waiting on its requests alone.
+func TestPoolAdvancesOnlyQueriesThatCanProgress(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 3
+	cfg.QueryConcurrency = 2
+	cfg.RequestTimeout = time.Minute
+	cfg.Timeout = time.Hour
+	advances := newAdvanceCounter(t, cfg)
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	b := tiny.NewNode(0b00000011) // 3, closer to the target than a
+	c := tiny.NewNode(0b00000101) // 5
+
+	// the first query sends to b, then to a when polled, then waits on both
+	state := p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: "first", Target: target, Seed: []tiny.Node{a, b}})
+	require.Equal(t, b, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.Equal(t, a, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingWithCapacity{}, state)
+	advances.since()
+
+	// adding a second query advances only the new query
+	state = p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: "second", Target: target, Seed: []tiny.Node{c}})
+	require.Equal(t, coordt.ActivityID("second"), state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).ActivityID)
+	require.Equal(t, 1, advances.since())
+
+	// the second query, having just sent a request, is polled once more and then waits
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingWithCapacity{}, state)
+	require.Equal(t, 1, advances.since())
+
+	// with both queries waiting and nothing due, a poll advances neither
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingWithCapacity{}, state)
+	require.Equal(t, epoch.Add(time.Minute), state.(*StatePoolWaitingWithCapacity).NextDue)
+	require.Equal(t, 0, advances.since())
+
+	// a response to the first query advances only that query, which still waits on a
+	state = p.Advance(ctx, epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{ActivityID: "first", NodeID: b})
+	require.IsType(t, &StatePoolWaitingWithCapacity{}, state)
+	require.Equal(t, 1, advances.since())
+}
+
+// TestPoolAdvancesWaitingQueryAtRequestDeadline checks that a waiting query is left alone until
+// its earliest request deadline, and is advanced from that instant on.
+func TestPoolAdvancesWaitingQueryAtRequestDeadline(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 1
+	cfg.QueryConcurrency = 1
+	cfg.RequestTimeout = time.Minute
+	cfg.Timeout = time.Hour
+	advances := newAdvanceCounter(t, cfg)
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+	b := tiny.NewNode(0b00000011) // 3, closer to the target than a
+
+	state := p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: "q", Target: target, Seed: []tiny.Node{a, b}})
+	require.Equal(t, b, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+	state = p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+	advances.since()
+
+	// before the request deadline the query is not advanced
+	state = p.Advance(ctx, epoch.Add(30*time.Second), &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+	require.Equal(t, epoch.Add(time.Minute), state.(*StatePoolWaitingAtCapacity).NextDue)
+	require.Equal(t, 0, advances.since())
+
+	// at the deadline the query is advanced, though the request has not yet passed it
+	state = p.Advance(ctx, epoch.Add(time.Minute), &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+	require.Equal(t, 1, advances.since())
+
+	// once the deadline has passed, b is unresponsive and the query moves on to a
+	state = p.Advance(ctx, epoch.Add(time.Minute+time.Nanosecond), &EventPoolPoll{})
+	require.Equal(t, a, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).NodeID)
+	require.Equal(t, 1, advances.since())
+}
+
+// TestPoolCountsWaitingQueriesTowardsConcurrency checks that queries the pool does not advance
+// still count towards its concurrency, so a new query waits for a free slot.
+func TestPoolCountsWaitingQueriesTowardsConcurrency(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultPoolConfig()
+	cfg.Concurrency = 2
+	cfg.QueryConcurrency = 1
+	advances := newAdvanceCounter(t, cfg)
+
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	target := tiny.Key(0b00000001)
+	a := tiny.NewNode(0b00000100) // 4
+
+	for _, id := range []coordt.ActivityID{"first", "second"} {
+		state := p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: id, Target: target, Seed: []tiny.Node{a}})
+		require.Equal(t, id, state.(*StatePoolFindCloser[tiny.Key, tiny.Node]).ActivityID)
+	}
+	state := p.Advance(ctx, epoch, &EventPoolPoll{})
+	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+	advances.since()
+
+	// both running queries wait without being advanced and fill the pool, so the third waits
+	state = p.Advance(ctx, epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{ActivityID: "third", Target: target, Seed: []tiny.Node{a}})
+	require.IsType(t, &StatePoolWaitingAtCapacity{}, state)
+	require.Equal(t, 0, advances.since())
+
+	stats, ok := p.Stats("third")
+	require.True(t, ok)
+	require.Equal(t, 0, stats.Requests)
+}
+
+// TestPoolMatchesPollingEveryQuery drives two pools in lockstep through the same random sequence
+// of responses, failures, clock steps, pauses and resumes. The reference pool has every query
+// marked as not waiting before each advance, so it polls every query as the pool did before
+// waiting queries were skipped. Every state the two return must be equal.
+func TestPoolMatchesPollingEveryQuery(t *testing.T) {
+	net := newBenchNetwork(500)
+	unreachable := func(n benchNode) bool { return n.Key()%7 == 0 }
+
+	for seed := range uint64(30) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			ctx := context.Background()
+			rng := rand.New(rand.NewPCG(seed, 11))
+			queries := 1 + rng.IntN(20)
+			cfg := &PoolConfig{
+				Concurrency:      1 + rng.IntN(queries),
+				Timeout:          2 * time.Minute,
+				Replication:      benchK,
+				QueryConcurrency: 1 + rng.IntN(4),
+				RequestTimeout:   10 * time.Second,
+				Tracer:           coordt.NoopTracer(),
+			}
+			type noMsg = coordt.NoMessage[kadtest.Key32, benchNode]
+			fast, err := NewPool[kadtest.Key32, benchNode, noMsg](benchSelf, cfg)
+			require.NoError(t, err)
+			ref, err := NewPool[kadtest.Key32, benchNode, noMsg](benchSelf, cfg)
+			require.NoError(t, err)
+
+			now := epoch
+			advance := func(ev PoolEvent) PoolState {
+				for _, qry := range ref.queries {
+					qry.waiting = false
+				}
+				want := ref.Advance(ctx, now, ev)
+				got := fast.Advance(ctx, now, ev)
+				require.Equal(t, want, got)
+				return got
+			}
+
+			type request struct {
+				id     coordt.ActivityID
+				target kadtest.Key32
+				node   benchNode
+			}
+			var pending []request
+			ids := make([]coordt.ActivityID, queries)
+			targets := make(map[coordt.ActivityID]kadtest.Key32, queries)
+			ended := 0
+			handle := func(st PoolState) bool {
+				switch st := st.(type) {
+				case *StatePoolFindCloser[kadtest.Key32, benchNode]:
+					pending = append(pending, request{id: st.ActivityID, target: st.Target, node: st.NodeID})
+				case *StatePoolQueryFinished[kadtest.Key32, benchNode], *StatePoolQueryTimeout:
+					ended++
+				case *StatePoolQueryFailure:
+					t.Fatalf("query could not be added: %v", st.Error)
+				default:
+					return false
+				}
+				return true
+			}
+
+			for i := range ids {
+				ids[i] = coordt.ActivityID(fmt.Sprintf("q%d", i))
+				targets[ids[i]] = kadtest.Key32(rng.Uint32())
+				handle(advance(&EventPoolAddFindCloserQuery[kadtest.Key32, benchNode]{
+					ActivityID: ids[i],
+					Target:     targets[ids[i]],
+					Seed:       net.answer(benchSelf, targets[ids[i]]),
+				}))
+			}
+
+			var ev PoolEvent = &EventPoolPoll{}
+			for step := 0; ended < queries; step++ {
+				require.Less(t, step, 100000, "queries did not end")
+				if handle(advance(ev)) {
+					ev = &EventPoolPoll{}
+					continue
+				}
+				ev = &EventPoolPoll{}
+				switch r := rng.IntN(10); {
+				case r == 0:
+					id := ids[rng.IntN(queries)]
+					if rng.IntN(2) == 0 {
+						require.Equal(t, ref.Pause(id), fast.Pause(id))
+					} else {
+						require.Equal(t, ref.Resume(id), fast.Resume(id))
+					}
+				case r < 3 || len(pending) == 0:
+					now = now.Add(time.Duration(rng.IntN(6)) * time.Second)
+				default:
+					i := rng.IntN(len(pending))
+					req := pending[i]
+					pending = slices.Delete(pending, i, i+1)
+					if unreachable(req.node) {
+						ev = &EventPoolNodeFailure[kadtest.Key32, benchNode]{ActivityID: req.id, NodeID: req.node, Error: errors.New("unreachable")}
+					} else {
+						ev = &EventPoolNodeResponse[kadtest.Key32, benchNode]{ActivityID: req.id, NodeID: req.node, CloserNodes: net.answer(req.node, req.target)}
+					}
+				}
+			}
 		})
 	}
 }
