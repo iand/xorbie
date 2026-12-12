@@ -436,6 +436,67 @@ func TestQueryBehaviourRequestConcurrency(t *testing.T) {
 	require.Len(t, requested, cfg.RequestConcurrency, "expected one outbound request per unit of request concurrency, got requests to %v", requested)
 }
 
+// TestQueryBehaviourQueryRequestConcurrency checks that a query started with its own request
+// concurrency dispatches that many requests in place of the behaviour's configured value.
+func TestQueryBehaviourQueryRequestConcurrency(t *testing.T) {
+	testCases := []struct {
+		name    string
+		message bool
+	}{
+		{name: "find closer"},
+		{name: "message", message: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			_, nodes, err := linearTopology(8)
+			require.NoError(t, err)
+
+			cfg := DefaultQueryConfig[tiny.Key, tiny.Node]()
+			cfg.RequestConcurrency = 3
+
+			b, err := NewQueryBehaviour[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, cfg)
+			require.NoError(t, err)
+
+			var seeds []tiny.Node
+			for _, n := range nodes[1:] {
+				seeds = append(seeds, n.NodeID)
+			}
+			target := nodes[7].NodeID.Key()
+
+			if tc.message {
+				b.Notify(ctx, &EventStartMessageQuery[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID:         "test",
+					Target:             target,
+					Message:            tiny.Message{Content: "msg", TargetKey: target},
+					KnownClosestNodes:  seeds,
+					NumResults:         10,
+					RequestConcurrency: 5,
+				})
+			} else {
+				b.Notify(ctx, &EventStartFindCloserQuery[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID:         "test",
+					Target:             target,
+					KnownClosestNodes:  seeds,
+					NumResults:         10,
+					RequestConcurrency: 5,
+				})
+			}
+
+			requested := 0
+			for _, ev := range PerformWhileReady(t, ctx, b) {
+				switch ev.(type) {
+				case *EventOutboundGetCloserNodes[tiny.Key, tiny.Node], *EventOutboundSendMessage[tiny.Key, tiny.Node, tiny.Message]:
+					requested++
+				}
+			}
+			require.Equal(t, 5, requested)
+		})
+	}
+}
+
 // TestQueryBehaviourNotifiesQueryTimeout checks that a query which runs out of time tells
 // its waiter so and releases the notifier that was held for it.
 func TestQueryBehaviourNotifiesQueryTimeout(t *testing.T) {
@@ -952,7 +1013,7 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 				markReading()
 				<-queryCtx.Done()
 				return nil
-			}, 2)
+			}, &QueryOptions{NumResults: 2})
 			done <- err
 		}()
 
@@ -1011,7 +1072,7 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 				seen++
 				<-release
 				return nil
-			}, numResults)
+			}, &QueryOptions{NumResults: numResults})
 			done <- err
 		}()
 
@@ -1089,7 +1150,7 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		const numResults = 5
-		closest, stats, err := c.QueryClosest(ctx, nodes[29].NodeID.Key(), nil, numResults)
+		closest, stats, err := c.QueryClosest(ctx, nodes[29].NodeID.Key(), nil, &QueryOptions{NumResults: numResults})
 		require.NoError(t, err)
 		require.Len(t, closest, numResults)
 		require.Equal(t, numResults, stats.Success)

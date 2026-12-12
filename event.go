@@ -106,6 +106,10 @@ type EventStartMessageQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N
 	KnownClosestNodes []N
 	Notify            QueryMonitor[K, N, M, *EventQueryFinished[K, N]]
 	NumResults        int // the minimum number of nodes to successfully contact before considering iteration complete
+
+	// RequestConcurrency is the maximum number of requests the query may have awaiting a
+	// response; zero uses [QueryConfig.RequestConcurrency].
+	RequestConcurrency int
 }
 
 func (*EventStartMessageQuery[K, N, M]) behaviourEvent() {}
@@ -118,6 +122,10 @@ type EventStartFindCloserQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K
 	KnownClosestNodes []N
 	Notify            QueryMonitor[K, N, M, *EventQueryFinished[K, N]]
 	NumResults        int // the minimum number of nodes to successfully contact before considering iteration complete
+
+	// RequestConcurrency is the maximum number of requests the query may have awaiting a
+	// response; zero uses [QueryConfig.RequestConcurrency].
+	RequestConcurrency int
 }
 
 func (*EventStartFindCloserQuery[K, N, M]) behaviourEvent() {}

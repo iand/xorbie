@@ -231,7 +231,7 @@ func TestExhaustiveQuery(t *testing.T) {
 		}
 
 		// Run a query to find the value
-		_, _, err = c.QueryClosest(ctx, target, qfn, 20)
+		_, _, err = c.QueryClosest(ctx, target, qfn, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 
 		require.Equal(t, 3, len(visited))
@@ -261,7 +261,7 @@ func TestQueryReturnsClosestNodes(t *testing.T) {
 			return nil
 		}
 
-		closest, stats, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), qfn, 20)
+		closest, stats, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 		require.True(t, stats.Exhausted)
 		require.NotEmpty(t, closest)
@@ -282,7 +282,7 @@ func TestQueryClosestWithNilQueryFunc(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
-		closest, stats, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, 20)
+		closest, stats, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 		require.True(t, stats.Exhausted)
 		require.NotEmpty(t, closest)
@@ -304,7 +304,7 @@ func TestQueryMessageWithNilQueryFunc(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		msg := tiny.Message{Content: "find this", TargetKey: nodes[3].NodeID.Key()}
-		closest, stats, err := c.QueryMessage(ctx, msg, nil, 20)
+		closest, stats, err := c.QueryMessage(ctx, msg, nil, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 		require.True(t, stats.Exhausted)
 		require.NotEmpty(t, closest)
@@ -337,7 +337,7 @@ func TestRoutingUpdatedEventEmittedForCloserNodes(t *testing.T) {
 
 		// Run a query to find the value
 		target := nodes[3].NodeID.Key()
-		_, _, err = c.QueryClosest(ctx, target, qfn, 20)
+		_, _, err = c.QueryClosest(ctx, target, qfn, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 
 		// the query run by the dht should have received a response from nodes[1] with closer nodes
@@ -520,7 +520,7 @@ func TestCoordinatorTimesOutIdleQuery(t *testing.T) {
 		}
 
 		start := time.Now()
-		_, _, err = c.QueryClosest(ctx, nodes[1].NodeID.Key(), qfn, 20)
+		_, _, err = c.QueryClosest(ctx, nodes[1].NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
 
 		require.Equal(t, []tiny.Node{nodes[1].NodeID}, rtr.contacts())
@@ -541,14 +541,14 @@ func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
 		{
 			name: "closest",
 			query: func(ctx context.Context, c *Coordinator[tiny.Key, tiny.Node, tiny.Message], target tiny.Key) error {
-				_, _, err := c.QueryClosest(ctx, target, nil, 20)
+				_, _, err := c.QueryClosest(ctx, target, nil, &QueryOptions{NumResults: 20})
 				return err
 			},
 		},
 		{
 			name: "message",
 			query: func(ctx context.Context, c *Coordinator[tiny.Key, tiny.Node, tiny.Message], target tiny.Key) error {
-				_, _, err := c.QueryMessage(ctx, tiny.Message{Content: "find", TargetKey: target}, nil, 20)
+				_, _, err := c.QueryMessage(ctx, tiny.Message{Content: "find", TargetKey: target}, nil, &QueryOptions{NumResults: 20})
 				return err
 			},
 		},
@@ -617,7 +617,7 @@ func TestCoordinatorCloseWaitsForRequests(t *testing.T) {
 
 		errc := make(chan error, 1)
 		go func() {
-			_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, 20)
+			_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, &QueryOptions{NumResults: 20})
 			errc <- err
 		}()
 		<-rtr.entered
@@ -638,7 +638,7 @@ func TestCoordinatorCloseEndsRunningOperations(t *testing.T) {
 		{
 			name: "query",
 			op: func(c *Coordinator[tiny.Key, tiny.Node, tiny.Message], nodes []*testPeer) error {
-				_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, 20)
+				_, _, err := c.QueryClosest(context.Background(), nodes[1].NodeID.Key(), nil, &QueryOptions{NumResults: 20})
 				return err
 			},
 		},
@@ -694,10 +694,10 @@ func TestCoordinatorOperationsAfterClose(t *testing.T) {
 		target := nodes[1].NodeID.Key()
 		msg := tiny.Message{Content: "store this", TargetKey: target}
 
-		_, _, err = c.QueryClosest(ctx, target, nil, 20)
+		_, _, err = c.QueryClosest(ctx, target, nil, &QueryOptions{NumResults: 20})
 		require.ErrorIs(t, err, ErrClosed)
 
-		_, _, err = c.QueryMessage(ctx, msg, nil, 20)
+		_, _, err = c.QueryMessage(ctx, msg, nil, &QueryOptions{NumResults: 20})
 		require.ErrorIs(t, err, ErrClosed)
 
 		_, err = c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID}, 1)
@@ -818,6 +818,106 @@ func TestCoordinatorPublishFollowUpRequestConcurrency(t *testing.T) {
 				go func() { _, _ = c.PublishFollowUp(ctx, msg) }()
 				synctest.Wait()
 				require.Len(t, rtr.contacts(), concurrency)
+			})
+		})
+	}
+}
+
+// TestCoordinatorQueryRequestConcurrency checks that QueryClosest and QueryMessage send as many
+// requests at once as QueryOptions.RequestConcurrency allows, and the configured
+// QueryConfig.RequestConcurrency when the options are nil or leave it zero.
+func TestCoordinatorQueryRequestConcurrency(t *testing.T) {
+	testCases := []struct {
+		name    string
+		message bool
+		opts    *QueryOptions
+		want    int
+	}{
+		{name: "closest nil options", opts: nil, want: 3},
+		{name: "closest zero request concurrency", opts: &QueryOptions{}, want: 3},
+		{name: "closest request concurrency 5", opts: &QueryOptions{RequestConcurrency: 5}, want: 5},
+		{name: "closest request concurrency 1", opts: &QueryOptions{RequestConcurrency: 1}, want: 1},
+		{name: "message nil options", message: true, opts: nil, want: 3},
+		{name: "message request concurrency 5", message: true, opts: &QueryOptions{RequestConcurrency: 5}, want: 5},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				self := tiny.NewNode(0)
+				rt, err := triert.New(self, nil)
+				require.NoError(t, err)
+				for k := range tiny.Key(8) {
+					require.True(t, rt.AddNode(tiny.NewNode(k+1)))
+				}
+
+				ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+				ccfg.Query.RequestConcurrency = 3
+
+				rtr := &silentRouter{}
+				c, err := NewCoordinator(self, rtr, rt, ccfg)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+				// none of the eight nodes in the table answers, so every request the query may
+				// send at once stays awaiting a response
+				target := tiny.Key(16)
+				if tc.message {
+					go func() {
+						_, _, _ = c.QueryMessage(ctx, tiny.Message{Content: "find", TargetKey: target}, nil, tc.opts)
+					}()
+				} else {
+					go func() { _, _, _ = c.QueryClosest(ctx, target, nil, tc.opts) }()
+				}
+				synctest.Wait()
+				require.Len(t, rtr.contacts(), tc.want)
+			})
+		})
+	}
+}
+
+// TestCoordinatorQueryOptionsNegative checks that a query given a negative field in its options
+// returns an error and does not send a request.
+func TestCoordinatorQueryOptionsNegative(t *testing.T) {
+	testCases := []struct {
+		name    string
+		message bool
+		opts    *QueryOptions
+	}{
+		{name: "closest request concurrency", opts: &QueryOptions{RequestConcurrency: -1}},
+		{name: "closest num results", opts: &QueryOptions{NumResults: -1}},
+		{name: "message request concurrency", message: true, opts: &QueryOptions{RequestConcurrency: -1}},
+		{name: "message num results", message: true, opts: &QueryOptions{NumResults: -1}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				self := tiny.NewNode(0)
+				rt, err := triert.New(self, nil)
+				require.NoError(t, err)
+				for k := range tiny.Key(4) {
+					require.True(t, rt.AddNode(tiny.NewNode(k+1)))
+				}
+
+				rtr := &silentRouter{}
+				c, err := NewCoordinator(self, rtr, rt, DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]())
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+				target := tiny.Key(16)
+				if tc.message {
+					_, _, err = c.QueryMessage(ctx, tiny.Message{Content: "find", TargetKey: target}, nil, tc.opts)
+				} else {
+					_, _, err = c.QueryClosest(ctx, target, nil, tc.opts)
+				}
+				require.Error(t, err)
+				synctest.Wait()
+				require.Empty(t, rtr.contacts())
 			})
 		})
 	}
@@ -1005,7 +1105,7 @@ func TestCoordinatorContinuesWhenPeerStalls(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, n := range nodes[1:] {
 			wg.Go(func() {
-				_, _, err := c.QueryClosest(ctx, n.NodeID.Key(), qfn, 20)
+				_, _, err := c.QueryClosest(ctx, n.NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 				require.NoError(t, err)
 			})
 		}
@@ -1077,7 +1177,7 @@ func TestCoordinatorQueryWaitsForDroppedRequest(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, _, err := c.QueryClosest(ctx, target.Key(), qfn, 20)
+			_, _, err := c.QueryClosest(ctx, target.Key(), qfn, &QueryOptions{NumResults: 20})
 			done <- err
 		}()
 
@@ -1143,7 +1243,7 @@ func TestCoordinatorPublishOptimisticOnceAnEstimateExists(t *testing.T) {
 			return nil
 		}
 		for _, n := range nodes[1:] {
-			_, _, err = c.QueryClosest(ctx, n.NodeID.Key(), qfn, 20)
+			_, _, err = c.QueryClosest(ctx, n.NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 			require.NoError(t, err)
 		}
 
@@ -1215,7 +1315,7 @@ func TestCoordinatorPublishUsesOptimisticWithEstimate(t *testing.T) {
 			return nil
 		}
 		for _, n := range nodes[1:] {
-			_, _, err = c.QueryClosest(ctx, n.NodeID.Key(), qfn, 20)
+			_, _, err = c.QueryClosest(ctx, n.NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 			require.NoError(t, err)
 		}
 
@@ -1459,7 +1559,7 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 			ctx := kadtest.CtxBubble(t)
 			c, nodes := newCoordinator(t, ctx)
 
-			closest, _, err := c.QueryClosest(ctx, nodes[39].NodeID.Key(), nil, 0)
+			closest, _, err := c.QueryClosest(ctx, nodes[39].NodeID.Key(), nil, nil)
 			require.NoError(t, err)
 			require.Len(t, closest, k)
 		})

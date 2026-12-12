@@ -131,11 +131,11 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 	switch tev := ev.(type) {
 	case *EventPoolAddFindCloserQuery[K, N]:
 		var noMessage M
-		if err := p.addQuery(tev.ActivityID, tev.Target, noMessage, true, tev.Seed, tev.NumResults); err != nil {
+		if err := p.addQuery(tev.ActivityID, tev.Target, noMessage, true, tev.Seed, tev.NumResults, tev.RequestConcurrency); err != nil {
 			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
 		}
 	case *EventPoolAddQuery[K, N, M]:
-		if err := p.addQuery(tev.ActivityID, tev.Target, tev.Message, false, tev.Seed, tev.NumResults); err != nil {
+		if err := p.addQuery(tev.ActivityID, tev.Target, tev.Message, false, tev.Seed, tev.NumResults, tev.RequestConcurrency); err != nil {
 			return &StatePoolQueryFailure{ActivityID: tev.ActivityID, Error: err}
 		}
 	case *EventPoolStopQuery:
@@ -347,9 +347,10 @@ func (p *Pool[K, N, M]) Stats(activityID coordt.ActivityID) (QueryStats, bool) {
 }
 
 // addQuery adds a query to the pool. A find closer query asks each node for nodes closer to
-// target and ignores msg; any other query sends msg to each node.
+// target and ignores msg; any other query sends msg to each node. A requestConcurrency of zero
+// gives the query the pool's QueryConcurrency.
 // TODO: remove target argument and use msg.Target
-func (p *Pool[K, N, M]) addQuery(activityID coordt.ActivityID, target K, msg M, findCloser bool, knownClosestNodes []N, numResults int) error {
+func (p *Pool[K, N, M]) addQuery(activityID coordt.ActivityID, target K, msg M, findCloser bool, knownClosestNodes []N, numResults, requestConcurrency int) error {
 	if _, exists := p.queryIndex[activityID]; exists {
 		return ErrDuplicateQuery
 	}
@@ -357,6 +358,9 @@ func (p *Pool[K, N, M]) addQuery(activityID coordt.ActivityID, target K, msg M, 
 
 	qryCfg := DefaultQueryConfig()
 	qryCfg.Concurrency = p.cfg.QueryConcurrency
+	if requestConcurrency != 0 {
+		qryCfg.Concurrency = requestConcurrency
+	}
 	qryCfg.RequestTimeout = p.cfg.RequestTimeout
 	qryCfg.Timeout = p.cfg.Timeout
 	qryCfg.Tracer = p.cfg.Tracer
@@ -470,6 +474,10 @@ type EventPoolAddFindCloserQuery[K kad.Key[K], N kad.NodeID[K]] struct {
 	Target     K                 // the target key for the query
 	Seed       []N               // an initial set of close nodes the query should use
 	NumResults int               // the minimum number of nodes to successfully contact before considering iteration complete
+
+	// RequestConcurrency is the maximum number of requests the query may have awaiting a
+	// response; zero uses [PoolConfig.QueryConcurrency] and a negative value fails the query.
+	RequestConcurrency int
 }
 
 // EventPoolAddQuery is an event that attempts to add a new query that sends a message.
@@ -479,6 +487,10 @@ type EventPoolAddQuery[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] st
 	Message    M                 // message to be sent to each node
 	Seed       []N               // an initial set of close nodes the query should use
 	NumResults int               // the minimum number of nodes to successfully contact before considering iteration complete
+
+	// RequestConcurrency is the maximum number of requests the query may have awaiting a
+	// response; zero uses [PoolConfig.QueryConcurrency] and a negative value fails the query.
+	RequestConcurrency int
 }
 
 // EventPoolStopQuery notifies a [Pool] to stop a query.

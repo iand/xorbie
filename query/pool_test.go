@@ -705,6 +705,134 @@ func TestPoolAddQueryFailure(t *testing.T) {
 	}
 }
 
+// drainRequests advances p with polls, starting from state, and returns the number of requests
+// each query sent before the pool returned a state other than a request.
+func drainRequests(t *testing.T, p *Pool[tiny.Key, tiny.Node, tiny.Message], state PoolState) map[coordt.ActivityID]int {
+	t.Helper()
+	sent := map[coordt.ActivityID]int{}
+	for {
+		switch st := state.(type) {
+		case *StatePoolFindCloser[tiny.Key, tiny.Node]:
+			sent[st.ActivityID]++
+		case *StatePoolSendMessage[tiny.Key, tiny.Node, tiny.Message]:
+			sent[st.ActivityID]++
+		default:
+			return sent
+		}
+		state = p.Advance(context.Background(), epoch, &EventPoolPoll{})
+	}
+}
+
+// seedNodes returns n nodes with keys 1 to n.
+func seedNodes(n int) []tiny.Node {
+	var nodes []tiny.Node
+	for k := range n {
+		nodes = append(nodes, tiny.NewNode(tiny.Key(k+1)))
+	}
+	return nodes
+}
+
+// TestPoolQueryRequestConcurrency checks that a query added with its own request concurrency
+// sends that many requests before any response, and that zero uses the pool's QueryConcurrency.
+func TestPoolQueryRequestConcurrency(t *testing.T) {
+	testCases := []struct {
+		name               string
+		message            bool
+		requestConcurrency int
+		seeds              int
+		want               int
+	}{
+		{name: "zero uses pool default", requestConcurrency: 0, seeds: 10, want: 3},
+		{name: "above pool default", requestConcurrency: 5, seeds: 10, want: 5},
+		{name: "below pool default", requestConcurrency: 1, seeds: 10, want: 1},
+		{name: "more than seeds", requestConcurrency: 10, seeds: 4, want: 4},
+		{name: "message query above pool default", message: true, requestConcurrency: 5, seeds: 10, want: 5},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultPoolConfig()
+			cfg.QueryConcurrency = 3
+			p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+			require.NoError(t, err)
+
+			activityID := coordt.ActivityID("test")
+			var add PoolEvent = &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+				ActivityID:         activityID,
+				Target:             tiny.Key(0),
+				Seed:               seedNodes(tc.seeds),
+				RequestConcurrency: tc.requestConcurrency,
+			}
+			if tc.message {
+				add = &EventPoolAddQuery[tiny.Key, tiny.Node, tiny.Message]{
+					ActivityID:         activityID,
+					Target:             tiny.Key(0),
+					Message:            tiny.Message{Content: "msg"},
+					Seed:               seedNodes(tc.seeds),
+					RequestConcurrency: tc.requestConcurrency,
+				}
+			}
+
+			sent := drainRequests(t, p, p.Advance(context.Background(), epoch, add))
+			require.Equal(t, map[coordt.ActivityID]int{activityID: tc.want}, sent)
+		})
+	}
+}
+
+// TestPoolQueryRequestConcurrencyNegative checks that a query added with a negative request
+// concurrency is refused.
+func TestPoolQueryRequestConcurrencyNegative(t *testing.T) {
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), DefaultPoolConfig())
+	require.NoError(t, err)
+
+	state := p.Advance(context.Background(), epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+		ActivityID:         "test",
+		Target:             tiny.Key(0),
+		Seed:               seedNodes(4),
+		RequestConcurrency: -1,
+	})
+	require.IsType(t, &StatePoolQueryFailure{}, state)
+	require.Error(t, state.(*StatePoolQueryFailure).Error)
+
+	_, ok := p.Stats("test")
+	require.False(t, ok)
+}
+
+// TestPoolQueriesKeepOwnRequestConcurrency checks that two queries in one pool each send up to
+// their own request concurrency, and that a query given a response sends again up to its own
+// limit rather than the pool's.
+func TestPoolQueriesKeepOwnRequestConcurrency(t *testing.T) {
+	cfg := DefaultPoolConfig()
+	cfg.QueryConcurrency = 3
+	p, err := NewPool[tiny.Key, tiny.Node, tiny.Message](tiny.NewNode(0), cfg)
+	require.NoError(t, err)
+
+	seeds := seedNodes(10)
+	sent := drainRequests(t, p, p.Advance(context.Background(), epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+		ActivityID:         "two",
+		Target:             tiny.Key(0),
+		Seed:               seeds,
+		RequestConcurrency: 2,
+	}))
+	require.Equal(t, map[coordt.ActivityID]int{"two": 2}, sent)
+
+	sent = drainRequests(t, p, p.Advance(context.Background(), epoch, &EventPoolAddFindCloserQuery[tiny.Key, tiny.Node]{
+		ActivityID:         "six",
+		Target:             tiny.Key(0),
+		Seed:               seeds,
+		RequestConcurrency: 6,
+	}))
+	require.Equal(t, map[coordt.ActivityID]int{"six": 6}, sent)
+
+	// one response to the query limited to six frees one slot, which it fills again; the query
+	// limited to two sends nothing more
+	sent = drainRequests(t, p, p.Advance(context.Background(), epoch, &EventPoolNodeResponse[tiny.Key, tiny.Node]{
+		ActivityID: "six",
+		NodeID:     seeds[0],
+	}))
+	require.Equal(t, map[coordt.ActivityID]int{"six": 1}, sent)
+}
+
 // advanceCounter counts the query advances a pool makes through the spans each advance starts.
 type advanceCounter struct {
 	recorder *tracetest.SpanRecorder

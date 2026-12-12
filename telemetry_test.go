@@ -147,7 +147,7 @@ func TestCoordinatorReportsThroughInjectedProvider(t *testing.T) {
 		return nil
 	}
 
-	_, _, err = c.QueryClosest(ctx, nodes[3].NodeID.Key(), qfn, 20)
+	_, _, err = c.QueryClosest(ctx, nodes[3].NodeID.Key(), qfn, &QueryOptions{NumResults: 20})
 	require.NoError(t, err)
 
 	sums := collectSums(t, reader)

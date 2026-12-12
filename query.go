@@ -436,10 +436,11 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			return nil, false
 		}
 		cmd = &query.EventPoolAddFindCloserQuery[K, N]{
-			ActivityID: ev.ActivityID,
-			Target:     ev.Target,
-			Seed:       ev.KnownClosestNodes,
-			NumResults: ev.NumResults,
+			ActivityID:         ev.ActivityID,
+			Target:             ev.Target,
+			Seed:               ev.KnownClosestNodes,
+			NumResults:         ev.NumResults,
+			RequestConcurrency: ev.RequestConcurrency,
 		}
 		if ev.Notify != nil {
 			p.notifiers[ev.ActivityID] = &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: ev.Notify}
@@ -449,11 +450,12 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			return nil, false
 		}
 		cmd = &query.EventPoolAddQuery[K, N, M]{
-			ActivityID: ev.ActivityID,
-			Target:     ev.Target,
-			Message:    ev.Message,
-			Seed:       ev.KnownClosestNodes,
-			NumResults: ev.NumResults,
+			ActivityID:         ev.ActivityID,
+			Target:             ev.Target,
+			Message:            ev.Message,
+			Seed:               ev.KnownClosestNodes,
+			NumResults:         ev.NumResults,
+			RequestConcurrency: ev.RequestConcurrency,
 		}
 		if ev.Notify != nil {
 			p.notifiers[ev.ActivityID] = &queryNotifier[K, N, M, *EventQueryFinished[K, N]]{monitor: ev.Notify}

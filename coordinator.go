@@ -485,6 +485,46 @@ func (c *Coordinator[K, N, M]) GetClosestNodes(ctx context.Context, k K, n int) 
 	return c.rt.NearestNodes(k, n), nil
 }
 
+// QueryOptions holds the settings of one query started by [Coordinator.QueryClosest] or
+// [Coordinator.QueryMessage]. A nil *QueryOptions, or a zero field, uses the coordinator's
+// configured value.
+type QueryOptions struct {
+	// NumResults is the minimum number of nodes to contact successfully before the query is
+	// complete; zero uses [CoordinatorConfig.ReplicationFactor].
+	NumResults int
+
+	// RequestConcurrency is the maximum number of requests the query may have awaiting a
+	// response; zero uses [QueryConfig.RequestConcurrency].
+	RequestConcurrency int
+}
+
+// resolveQueryOptions returns a copy of opts with each zero field replaced by the configured
+// value, or an error if a field is negative. A nil opts gives the configured values.
+func resolveQueryOptions(opts *QueryOptions, replication, requestConcurrency int) (QueryOptions, error) {
+	if opts == nil {
+		return QueryOptions{NumResults: replication, RequestConcurrency: requestConcurrency}, nil
+	}
+	return opts.resolve(replication, requestConcurrency)
+}
+
+// resolve returns opts with each zero field replaced by the configured value, or an error if a
+// field is negative.
+func (opts QueryOptions) resolve(replication, requestConcurrency int) (QueryOptions, error) {
+	if opts.NumResults < 0 {
+		return opts, fmt.Errorf("query num results must not be negative: %d", opts.NumResults)
+	}
+	if opts.RequestConcurrency < 0 {
+		return opts, fmt.Errorf("query request concurrency must not be negative: %d", opts.RequestConcurrency)
+	}
+	if opts.NumResults == 0 {
+		opts.NumResults = replication
+	}
+	if opts.RequestConcurrency == 0 {
+		opts.RequestConcurrency = requestConcurrency
+	}
+	return opts, nil
+}
+
 // QueryClosest starts a query that attempts to find the closest nodes to the target key.
 // It returns the closest nodes found to the target key and statistics on the actions of the query.
 //
@@ -494,13 +534,19 @@ func (c *Coordinator[K, N, M]) GetClosestNodes(ctx context.Context, k K, n int) 
 // of closest nodes. fn may be nil, in which case the query terminates only when it has visited the
 // configured minimum number of closest nodes.
 //
-// numResults specifies the minimum number of nodes to successfully contact before considering iteration complete.
-// The query is considered to be exhausted when it has received responses from at least this number of nodes
-// and there are no closer nodes remaining to be contacted. [CoordinatorConfig.ReplicationFactor] is used if
-// this value is less than 1.
-func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
+// opts sets the number of nodes the query must contact and the number of requests it may have
+// awaiting a response; nil uses the configured values. The query is considered to be exhausted
+// when it has received responses from at least that number of nodes and there are no closer nodes
+// remaining to be contacted. A negative field in opts returns an error without starting the query.
+func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn coordt.QueryFunc[K, N, M], opts *QueryOptions) ([]N, coordt.QueryStats, error) {
 	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.QueryClosest")
 	defer span.End()
+
+	qo, err := resolveQueryOptions(opts, c.cfg.ReplicationFactor, c.cfg.Query.RequestConcurrency)
+	if err != nil {
+		return nil, coordt.QueryStats{}, err
+	}
+
 	activityID := c.newActivityID()
 	c.cfg.Logger.Debug("starting query for closest nodes", logAttrActivityID(activityID), logAttrKey(target))
 
@@ -511,23 +557,20 @@ func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn co
 		fn = func(context.Context, N, M, coordt.QueryStats) error { return nil }
 	}
 
-	if numResults < 1 {
-		numResults = c.cfg.ReplicationFactor
-	}
-
-	seedIDs, err := c.GetClosestNodes(ctx, target, numResults)
+	seedIDs, err := c.GetClosestNodes(ctx, target, qo.NumResults)
 	if err != nil {
 		return nil, coordt.QueryStats{}, err
 	}
 
-	waiter := NewQueryWaiter[K, N, M](numResults)
+	waiter := NewQueryWaiter[K, N, M](qo.NumResults)
 
 	cmd := &EventStartFindCloserQuery[K, N, M]{
-		ActivityID:        activityID,
-		Target:            target,
-		KnownClosestNodes: seedIDs,
-		Notify:            waiter,
-		NumResults:        numResults,
+		ActivityID:         activityID,
+		Target:             target,
+		KnownClosestNodes:  seedIDs,
+		Notify:             waiter,
+		NumResults:         qo.NumResults,
+		RequestConcurrency: qo.RequestConcurrency,
 	}
 
 	// queue the start of the query
@@ -545,15 +588,20 @@ func (c *Coordinator[K, N, M]) QueryClosest(ctx context.Context, target K, fn co
 // of closest nodes. fn may be nil, in which case the query terminates only when it has visited the
 // configured minimum number of closest nodes.
 //
-// numResults specifies the minimum number of nodes to successfully contact before considering iteration complete.
-// The query is considered to be exhausted when it has received responses from at least this number of nodes
-// and there are no closer nodes remaining to be contacted. [CoordinatorConfig.ReplicationFactor] is used if
-// this value is less than 1.
-func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coordt.QueryFunc[K, N, M], numResults int) ([]N, coordt.QueryStats, error) {
+// opts sets the number of nodes the query must contact and the number of requests it may have
+// awaiting a response; nil uses the configured values. The query is considered to be exhausted
+// when it has received responses from at least that number of nodes and there are no closer nodes
+// remaining to be contacted. A negative field in opts returns an error without starting the query.
+func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coordt.QueryFunc[K, N, M], opts *QueryOptions) ([]N, coordt.QueryStats, error) {
 	ctx, span := coordt.StartSpan(ctx, c.tele.Tracer, "Coordinator.QueryMessage")
 	defer span.End()
 	if any(msg) == nil {
 		return nil, coordt.QueryStats{}, fmt.Errorf("no message supplied for query")
+	}
+
+	qo, err := resolveQueryOptions(opts, c.cfg.ReplicationFactor, c.cfg.Query.RequestConcurrency)
+	if err != nil {
+		return nil, coordt.QueryStats{}, err
 	}
 
 	if fn == nil {
@@ -566,24 +614,21 @@ func (c *Coordinator[K, N, M]) QueryMessage(ctx context.Context, msg M, fn coord
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	if numResults < 1 {
-		numResults = c.cfg.ReplicationFactor
-	}
-
-	seedIDs, err := c.GetClosestNodes(ctx, msg.Target(), numResults)
+	seedIDs, err := c.GetClosestNodes(ctx, msg.Target(), qo.NumResults)
 	if err != nil {
 		return nil, coordt.QueryStats{}, err
 	}
 
-	waiter := NewQueryWaiter[K, N, M](numResults)
+	waiter := NewQueryWaiter[K, N, M](qo.NumResults)
 
 	cmd := &EventStartMessageQuery[K, N, M]{
-		ActivityID:        activityID,
-		Target:            msg.Target(),
-		Message:           msg,
-		KnownClosestNodes: seedIDs,
-		Notify:            waiter,
-		NumResults:        numResults,
+		ActivityID:         activityID,
+		Target:             msg.Target(),
+		Message:            msg,
+		KnownClosestNodes:  seedIDs,
+		Notify:             waiter,
+		NumResults:         qo.NumResults,
+		RequestConcurrency: qo.RequestConcurrency,
 	}
 
 	// queue the start of the query

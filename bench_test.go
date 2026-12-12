@@ -39,7 +39,7 @@ func BenchmarkCoordinatorQuery(b *testing.B) {
 			c := net.coordinator(b, passes.meter, passes.tracer)
 
 			lookup := func(i int) int {
-				_, stats, err := c.QueryClosest(ctx, net.targets[i%len(net.targets)], nil, benchK)
+				_, stats, err := c.QueryClosest(ctx, net.targets[i%len(net.targets)], nil, &QueryOptions{NumResults: benchK})
 				if err != nil {
 					b.Fatalf("query: %v", err)
 				}
