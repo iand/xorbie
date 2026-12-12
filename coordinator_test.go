@@ -382,10 +382,17 @@ func TestBootstrap(t *testing.T) {
 		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
 		ccfg.Routing.BootstrapPeers = []tiny.Node{nodes[1].NodeID}
 
+		// the routing table starts with one node, which would start a bootstrap as soon as the
+		// event loop runs and send its routing updates before the notifier below is set
+		ccfg.Routing.BootstrapMinimumPopulation = 0
+
 		self := nodes[0].NodeID
 		d, err := NewCoordinator(self, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+		// let the event loop do any work it starts on its own before the notifier is set
+		synctest.Wait()
 
 		rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 		d.SetRoutingNotifier(rn)
