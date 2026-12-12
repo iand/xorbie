@@ -328,6 +328,67 @@ func TestQueryBehaviourQueuesOneAddNodesPerResponse(t *testing.T) {
 	}
 }
 
+// TestQueryBehaviourReportsConnectivityOnlyForSentRequests checks that a failed request is
+// reported to routing as a node without connectivity, and that a request the network dropped
+// before sending it is not.
+func TestQueryBehaviourReportsConnectivityOnlyForSentRequests(t *testing.T) {
+	_, nodes, err := linearTopology(2)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name string
+		err  error
+		want []tiny.Node
+	}{
+		{
+			name: "request failed",
+			err:  context.DeadlineExceeded,
+			want: []tiny.Node{nodes[1].NodeID},
+		},
+		{
+			name: "request dropped",
+			err:  ErrRequestDropped,
+			want: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := kadtest.CtxShort(t)
+
+			target := nodes[1].NodeID.Key()
+			b, err := NewQueryBehaviour[tiny.Key, tiny.Node, tiny.Message](nodes[0].NodeID, DefaultQueryConfig[tiny.Key, tiny.Node]())
+			require.NoError(t, err)
+
+			b.Notify(ctx, &EventStartFindCloserQuery[tiny.Key, tiny.Node, tiny.Message]{
+				ActivityID:        "test",
+				Target:            target,
+				KnownClosestNodes: []tiny.Node{nodes[1].NodeID},
+				Notify:            NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](5),
+				NumResults:        10,
+			})
+			bev, ok := b.Perform(ctx)
+			require.True(t, ok)
+			require.IsType(t, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{}, bev)
+
+			b.Notify(ctx, &EventGetCloserNodesFailure[tiny.Key, tiny.Node]{
+				ActivityID: "test",
+				To:         nodes[1].NodeID,
+				Target:     target,
+				Err:        tc.err,
+			})
+
+			var got []tiny.Node
+			for _, ev := range PerformWhileReady(t, ctx, b) {
+				if nc, ok := ev.(*EventNotifyNonConnectivity[tiny.Key, tiny.Node]); ok {
+					got = append(got, nc.NodeID)
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // TestQueryBehaviourRequestConcurrency asserts that a query with more seeds
 // than its request concurrency dispatches up to that concurrency, rather than
 // one request at a time.

@@ -326,6 +326,9 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		return nil, fmt.Errorf("publish behaviour: %w", err)
 	}
 
+	queryBehaviour.network = networkDispatcher
+	networkDispatcher.capacity.onFreed = queryBehaviour.capacityFreed
+
 	queryBehaviour.inbound.setReserve(cfg.Network.Capacity)
 	routingBehaviour.inbound.setReserve(cfg.Network.Capacity)
 	publishBehaviour.inbound.setReserve(cfg.Network.Capacity)

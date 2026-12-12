@@ -137,8 +137,8 @@ type NetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] st
 	// closed records that Close has run, after which no node handler is created.
 	closed bool
 
-	// slots limits the number of requests queued or in flight across all node handlers
-	slots *slots
+	// capacity limits the number of requests queued or in flight across all node handlers
+	capacity *capacity[N]
 
 	// counterRequestsDropped tracks the number of requests dropped due to no available
 	// capacity.
@@ -166,7 +166,7 @@ func NewNetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 		cfg:          *cfg,
 		rtr:          rtr,
 		nodeHandlers: make(map[string]*NodeHandler[K, N, M]),
-		slots:        newSlots(cfg.Capacity),
+		capacity:     newCapacity[N](cfg.Capacity),
 		logger:       cfg.Logger.With("behaviour", "network"),
 		tracer:       cfg.Tracer,
 	}
@@ -184,7 +184,7 @@ func NewNetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 		"network_requests_in_flight",
 		metric.WithDescription("Number of requests accepted by a node handler but not yet completed"),
 		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
-			o.Observe(int64(b.slots.held()))
+			o.Observe(int64(b.capacity.inUse()))
 			return nil
 		}),
 	)
@@ -207,37 +207,63 @@ func NewNetworkDispatcher[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]]
 	return b, nil
 }
 
-// slots is a counting semaphore that never blocks a caller.
-type slots struct {
-	tokens chan struct{}
+// capacity counts the requests held across all node handlers, and records whether a caller is
+// waiting for a slot to be freed. Every node handler's own count is guarded by the same mutex,
+// so that a caller checking for capacity cannot miss a release that happens at the same time.
+type capacity[N any] struct {
+	mu    sync.Mutex
+	limit int
+	held  int
+
+	// waiting records that a caller found every slot taken and is to be told when one is freed.
+	waiting bool
+
+	// onFreed is called after a node handler releases a slot that a caller is waiting for, with
+	// the handler's node and whether the caller was waiting for capacity across all nodes. It is
+	// set before any request is made and is nil when no caller waits.
+	onFreed func(node N, anyNode bool)
 }
 
-func newSlots(n int) *slots {
-	return &slots{tokens: make(chan struct{}, n)}
+func newCapacity[N any](limit int) *capacity[N] {
+	return &capacity[N]{limit: limit}
 }
 
-// acquire takes a slot, reporting whether one was free.
-func (s *slots) acquire() bool {
-	select {
-	case s.tokens <- struct{}{}:
-		return true
-	default:
+// inUse returns the number of slots currently taken.
+func (c *capacity[N]) inUse() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.held
+}
+
+// awaitCapacity reports whether a request to node n would find capacity now. When it would not,
+// the dispatcher records that a caller is waiting and reports the next release of a slot for n,
+// or of any slot if all are taken, through the capacity's onFreed function.
+func (b *NetworkDispatcher[K, N, M]) awaitCapacity(n N) bool {
+	b.nodeHandlersMu.Lock()
+	defer b.nodeHandlersMu.Unlock()
+
+	if b.closed {
 		return false
 	}
-}
 
-// release returns a slot taken by a previous call to acquire. It does not block when no
-// slots are held, so an unbalanced release cannot stop the caller.
-func (s *slots) release() {
-	select {
-	case <-s.tokens:
-	default:
+	h := b.nodeHandlers[handlerKey(n)]
+
+	c := b.capacity
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	nodeFull := h != nil && h.nodeHeld >= h.nodeLimit
+	anyFull := c.held >= c.limit
+	if !nodeFull && !anyFull {
+		return true
 	}
-}
-
-// held returns the number of slots currently taken.
-func (s *slots) held() int {
-	return len(s.tokens)
+	if nodeFull {
+		h.nodeWaiting = true
+	}
+	if anyFull {
+		c.waiting = true
+	}
+	return false
 }
 
 // handlerCount returns the number of node handlers the dispatcher is holding.
@@ -304,7 +330,7 @@ func (b *NetworkDispatcher[K, N, M]) notifyHandler(ctx context.Context, to N, ev
 	hk := handlerKey(to)
 	nh, ok := b.nodeHandlers[hk]
 	if !ok {
-		nh = NewNodeHandler(to, b.rtr, b.slots, &b.cfg, b.evictIdle)
+		nh = NewNodeHandler(to, b.rtr, b.capacity, &b.cfg, b.evictIdle)
 		b.nodeHandlers[hk] = nh
 	}
 	return nh.Notify(ctx, ev)
@@ -362,11 +388,19 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// maxCloserNodes is the most closer nodes a response may hold before it is rejected.
 	maxCloserNodes int
 
-	// slots is the capacity shared with every other node handler, and nodeSlots the
-	// capacity of this handler alone. A request holds one of each from the moment it is
-	// accepted until it has been sent or discarded.
-	slots     *slots
-	nodeSlots *slots
+	// capacity is shared with every other node handler. A request holds one of its slots and
+	// one of this handler's own from the moment it is accepted until it has been sent or
+	// discarded.
+	capacity *capacity[N]
+
+	// nodeLimit is the number of requests this handler may hold, and nodeHeld the number it
+	// holds. nodeHeld is guarded by the capacity's mutex.
+	nodeLimit int
+	nodeHeld  int
+
+	// nodeWaiting records that a caller found this handler full and is to be told when one of
+	// its slots is freed. It is guarded by the capacity's mutex.
+	nodeWaiting bool
 
 	// pending holds the accepted requests that have not been sent yet
 	pending chan CtxEvent[NodeHandlerRequest]
@@ -387,15 +421,15 @@ type NodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 }
 
 // NewNodeHandler returns a new [NodeHandler] that sends requests to node self through rtr.
-func NewNodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, rtr coordt.Router[K, N, M], slots *slots, cfg *NetworkConfig, onIdle func(*NodeHandler[K, N, M]) bool) *NodeHandler[K, N, M] {
+func NewNodeHandler[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](self N, rtr coordt.Router[K, N, M], capacity *capacity[N], cfg *NetworkConfig, onIdle func(*NodeHandler[K, N, M]) bool) *NodeHandler[K, N, M] {
 	h := &NodeHandler[K, N, M]{
 		self:           self,
 		rtr:            rtr,
 		tracer:         cfg.Tracer,
 		logger:         cfg.Logger,
 		maxCloserNodes: cfg.MaxCloserNodes,
-		slots:          slots,
-		nodeSlots:      newSlots(cfg.NodeCapacity),
+		capacity:       capacity,
+		nodeLimit:      cfg.NodeCapacity,
 		pending:        make(chan CtxEvent[NodeHandlerRequest], cfg.NodeCapacity),
 		idleTimeout:    cfg.IdleTimeout,
 		onIdle:         onIdle,
@@ -439,7 +473,9 @@ func (h *NodeHandler[K, N, M]) run() {
 // idle reports whether every request the handler accepted has been sent or discarded. A
 // request holds one of the handler's own slots until then.
 func (h *NodeHandler[K, N, M]) idle() bool {
-	return len(h.nodeSlots.tokens) == 0
+	h.capacity.mu.Lock()
+	defer h.capacity.mu.Unlock()
+	return h.nodeHeld == 0
 }
 
 // Notify accepts a request to be sent to the handler's node, reporting whether capacity was
@@ -448,11 +484,7 @@ func (h *NodeHandler[K, N, M]) Notify(ctx context.Context, ev NodeHandlerRequest
 	ctx, span := coordt.StartSpan(ctx, h.tracer, "NodeHandler.Notify")
 	defer span.End()
 
-	if !h.slots.acquire() {
-		return false
-	}
-	if !h.nodeSlots.acquire() {
-		h.slots.release()
+	if !h.acquire() {
 		return false
 	}
 
@@ -461,10 +493,42 @@ func (h *NodeHandler[K, N, M]) Notify(ctx context.Context, ev NodeHandlerRequest
 	return true
 }
 
-// release returns the capacity held by a request that has been sent or discarded.
+// acquire takes one slot shared by all handlers and one of this handler's own, reporting
+// whether both were free.
+func (h *NodeHandler[K, N, M]) acquire() bool {
+	c := h.capacity
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.held >= c.limit || h.nodeHeld >= h.nodeLimit {
+		return false
+	}
+	c.held++
+	h.nodeHeld++
+	return true
+}
+
+// release returns the capacity held by a request that has been sent or discarded, and tells
+// a caller waiting for that capacity that it has been freed.
 func (h *NodeHandler[K, N, M]) release() {
-	h.nodeSlots.release()
-	h.slots.release()
+	c := h.capacity
+	c.mu.Lock()
+	if c.held > 0 {
+		c.held--
+	}
+	if h.nodeHeld > 0 {
+		h.nodeHeld--
+	}
+	notify := h.nodeWaiting || c.waiting
+	anyNode := c.waiting
+	h.nodeWaiting = false
+	c.waiting = false
+	onFreed := c.onFreed
+	c.mu.Unlock()
+
+	if notify && onFreed != nil {
+		onFreed(h.self, anyNode)
+	}
 }
 
 func (h *NodeHandler[K, N, M]) sendUntilStopped(ctx context.Context, ev NodeHandlerRequest) {

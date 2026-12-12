@@ -21,6 +21,10 @@ type StateNodeNotContacted struct{}
 // StateNodeWaiting indicates that a query is waiting for a response from the node.
 type StateNodeWaiting struct {
 	Deadline time.Time
+
+	// AwaitingCapacity reports that the request was dropped before it was sent, and that the
+	// node is asked again once network capacity is freed.
+	AwaitingCapacity bool
 }
 
 // StateNodeUnresponsive indicates that the node did not respond within the configured timeout.

@@ -181,7 +181,7 @@ func TestNodeHandlerRejectsTooManyCloserNodes(t *testing.T) {
 			cfg.Logger = slog.New(slog.DiscardHandler)
 			cfg.MaxCloserNodes = 3
 
-			h := NewNodeHandler(to, &closerRouter{closer: closer(tc.closer)}, newSlots(cfg.Capacity), cfg, nil)
+			h := NewNodeHandler(to, &closerRouter{closer: closer(tc.closer)}, newCapacity[tiny.Node](cfg.Capacity), cfg, nil)
 			t.Cleanup(h.Close)
 
 			got := make(chan BehaviourEvent, 1)
@@ -430,6 +430,122 @@ func TestNetworkDispatcherKeepsBusyNodeHandlers(t *testing.T) {
 		synctest.Wait()
 		require.Zero(t, b.handlerCount(), "handler was not evicted after its request completed")
 	})
+}
+
+// freedCall records one call to a capacity's onFreed function.
+type freedCall struct {
+	node    tiny.Node
+	anyNode bool
+}
+
+// TestNetworkDispatcherAwaitCapacity checks that awaitCapacity reports whether a request to a
+// node would find capacity, and that a caller told it would not is told once a slot it could
+// use is released.
+func TestNetworkDispatcherAwaitCapacity(t *testing.T) {
+	_, nodes, err := linearTopology(3)
+	require.NoError(t, err)
+	n1, n2 := nodes[1].NodeID, nodes[2].NodeID
+
+	testCases := []struct {
+		name         string
+		capacity     int
+		nodeCapacity int
+		occupy       []tiny.Node // nodes sent a request that is held until released
+		await        []tiny.Node // nodes passed to awaitCapacity, in order
+		wantFree     []bool      // awaitCapacity's result for each of await
+		wantFreed    []freedCall // calls to onFreed once the held requests are released
+	}{
+		{
+			name:         "free slot is reported free and does not wait",
+			capacity:     4,
+			nodeCapacity: 1,
+			occupy:       []tiny.Node{n2},
+			await:        []tiny.Node{n1},
+			wantFree:     []bool{true},
+		},
+		{
+			name:         "full node waits for that node",
+			capacity:     4,
+			nodeCapacity: 1,
+			occupy:       []tiny.Node{n1},
+			await:        []tiny.Node{n1},
+			wantFree:     []bool{false},
+			wantFreed:    []freedCall{{node: n1}},
+		},
+		{
+			name:         "full network waits for any node",
+			capacity:     1,
+			nodeCapacity: 1,
+			occupy:       []tiny.Node{n2},
+			await:        []tiny.Node{n1},
+			wantFree:     []bool{false},
+			wantFreed:    []freedCall{{node: n2, anyNode: true}},
+		},
+		{
+			name:         "release without a waiter sends nothing",
+			capacity:     4,
+			nodeCapacity: 1,
+			occupy:       []tiny.Node{n1},
+		},
+		{
+			name:         "two waits for one node are told once",
+			capacity:     4,
+			nodeCapacity: 1,
+			occupy:       []tiny.Node{n1},
+			await:        []tiny.Node{n1, n1},
+			wantFree:     []bool{false, false},
+			wantFreed:    []freedCall{{node: n1}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := kadtest.CtxBubble(t)
+
+				cfg := DefaultNetworkConfig()
+				cfg.Capacity = tc.capacity
+				cfg.NodeCapacity = tc.nodeCapacity
+
+				rtr := &blockingRouter{release: make(chan struct{})}
+				b, err := NewNetworkDispatcher(rtr, cfg)
+				require.NoError(t, err)
+				t.Cleanup(b.Close)
+
+				var mu sync.Mutex
+				var freed []freedCall
+				b.capacity.onFreed = func(node tiny.Node, anyNode bool) {
+					mu.Lock()
+					defer mu.Unlock()
+					freed = append(freed, freedCall{node: node, anyNode: anyNode})
+				}
+
+				notify := NotifyFunc[BehaviourEvent](func(ctx context.Context, ev BehaviourEvent) {})
+				for _, n := range tc.occupy {
+					b.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
+						ActivityID: "occupy",
+						To:         n,
+						Target:     n.Key(),
+						Notify:     notify,
+					})
+				}
+				synctest.Wait()
+
+				var gotFree []bool
+				for _, n := range tc.await {
+					gotFree = append(gotFree, b.awaitCapacity(n))
+				}
+				require.Equal(t, tc.wantFree, gotFree)
+
+				close(rtr.release)
+				synctest.Wait()
+
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, tc.wantFreed, freed)
+			})
+		})
+	}
 }
 
 // TestEvictIdleRefusesBusyHandler checks that evictIdle declines a handler holding a

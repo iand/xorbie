@@ -1013,6 +1013,87 @@ func TestCoordinatorContinuesWhenPeerStalls(t *testing.T) {
 	})
 }
 
+// gateRouter holds every request to one node until gate is closed.
+type gateRouter struct {
+	coordt.Router[tiny.Key, tiny.Node, tiny.Message]
+	held tiny.Node
+	gate chan struct{}
+}
+
+func (r *gateRouter) SendMessage(ctx context.Context, to tiny.Node, req tiny.Message, deadline time.Time) (tiny.Message, error) {
+	if to.Equal(r.held) {
+		<-r.gate
+	}
+	return r.Router.SendMessage(ctx, to, req, deadline)
+}
+
+func (r *gateRouter) GetClosestNodes(ctx context.Context, to tiny.Node, target tiny.Key, deadline time.Time) ([]tiny.Node, error) {
+	if to.Equal(r.held) {
+		<-r.gate
+	}
+	return r.Router.GetClosestNodes(ctx, to, target, deadline)
+}
+
+// TestCoordinatorQueryWaitsForDroppedRequest checks that a query whose request to a node is
+// dropped because the node has no free capacity asks that node again once capacity is freed,
+// instead of treating the node as failed.
+func TestCoordinatorQueryWaitsForDroppedRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := kadtest.CtxBubble(t)
+
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		target := nodes[3].NodeID
+
+		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		ccfg.Network.NodeCapacity = 1
+
+		rtr := &gateRouter{Router: nodes[0].Router, held: target, gate: make(chan struct{})}
+
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+		// occupy the target's only slot so the query's request to it is dropped
+		c.networkDispatcher.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
+			ActivityID: "occupy",
+			To:         target,
+			Target:     target.Key(),
+			Deadline:   time.Now().Add(time.Hour),
+			Notify:     NotifyFunc[BehaviourEvent](func(context.Context, BehaviourEvent) {}),
+		})
+
+		var mu sync.Mutex
+		visited := false
+		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
+			if id.Equal(target) {
+				mu.Lock()
+				visited = true
+				mu.Unlock()
+			}
+			return nil
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := c.QueryClosest(ctx, target.Key(), qfn, 20)
+			done <- err
+		}()
+
+		// the query has reached the target and found it full
+		synctest.Wait()
+
+		// free the target's slot
+		close(rtr.gate)
+
+		require.NoError(t, <-done)
+		mu.Lock()
+		defer mu.Unlock()
+		require.True(t, visited, "query did not ask the node whose request was dropped")
+	})
+}
+
 // TestCoordinatorPublishOptimisticNeedsAnEstimate checks that an optimistic publish started
 // before the coordinator can estimate the size of the network is refused, and refused in a way
 // the caller can tell apart from any other failure so that it can fall back to another strategy.

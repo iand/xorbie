@@ -83,7 +83,7 @@ func BenchmarkNodeHandler(b *testing.B) {
 	b.Run("op=create", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			h := NewNodeHandler(to, net, newSlots(cfg.Capacity), cfg, nil)
+			h := NewNodeHandler(to, net, newCapacity[tiny.Node](cfg.Capacity), cfg, nil)
 			h.Close()
 			<-h.done
 		}
@@ -91,7 +91,7 @@ func BenchmarkNodeHandler(b *testing.B) {
 
 	b.Run("op=request", func(b *testing.B) {
 		ctx := context.Background()
-		h := NewNodeHandler(to, net, newSlots(cfg.Capacity), cfg, nil)
+		h := NewNodeHandler(to, net, newCapacity[tiny.Node](cfg.Capacity), cfg, nil)
 		defer h.Close()
 		done := benchNotify(make(chan BehaviourEvent, 1))
 		b.ReportAllocs()
@@ -117,7 +117,7 @@ func BenchmarkNodeHandler(b *testing.B) {
 		ecfg.IdleTimeout = time.Microsecond
 		b.ReportAllocs()
 		for range b.N {
-			h := NewNodeHandler(to, net, newSlots(ecfg.Capacity), &ecfg, func(h *NodeHandler[tiny.Key, tiny.Node, tiny.Message]) bool {
+			h := NewNodeHandler(to, net, newCapacity[tiny.Node](ecfg.Capacity), &ecfg, func(h *NodeHandler[tiny.Key, tiny.Node, tiny.Message]) bool {
 				h.Close()
 				return true
 			})

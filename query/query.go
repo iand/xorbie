@@ -120,6 +120,12 @@ func DefaultQueryConfig() *QueryConfig {
 // still running, the query stops and reports [StateQueryTimeout], treating its in-flight requests
 // as failed. Timing out is sticky in the same way finishing is.
 //
+// A request the network drops for lack of capacity was never sent, so the node is not treated
+// as failed. The node keeps its request slot and deadline and waits until capacity is freed, then is
+// asked again; if its deadline passes first it is marked unresponsive. Waiting in this way keeps
+// a query's demand within its concurrency, so a busy network holds the query back instead of
+// losing its work.
+//
 // The node the query is running on is excluded throughout, both from the seed set and from
 // the closer nodes carried by any response.
 type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
@@ -193,10 +199,14 @@ type Query[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// every responsive node it found inside the region, which may be more.
 	targetNodes []N
 
-	// inFlight is the number of requests awaiting a response. It never exceeds
-	// [QueryConfig.Concurrency], which is what bounds how many requests the query has out at
-	// once.
+	// inFlight is the number of requests awaiting a response, including those dropped by the
+	// network and waiting for capacity. It never exceeds [QueryConfig.Concurrency], which is
+	// what bounds how many requests the query has out at once.
 	inFlight int
+
+	// awaitingCapacity is the number of requests counted in inFlight that were dropped by the
+	// network and wait for capacity to be freed.
+	awaitingCapacity int
 
 	// paused prevents the query from sending new requests.
 	paused bool
@@ -322,6 +332,8 @@ func (q *Query[K, N, M]) Advance(ctx context.Context, now time.Time, ev QueryEve
 	case *EventQueryNodeFailure[K, N]:
 		span.RecordError(tev.Error)
 		q.onNodeFailure(tev.NodeID)
+	case *EventQueryRequestDropped[K, N]:
+		q.onRequestDropped(tev.NodeID, tev.CapacityFree)
 	case *EventQueryPoll:
 		// no event to process
 
@@ -362,6 +374,9 @@ walk:
 		case *StateNodeWaiting:
 			if now.After(st.Deadline) {
 				// mark node as unresponsive
+				if st.AwaitingCapacity {
+					q.awaitingCapacity--
+				}
 				ni.State = &StateNodeUnresponsive{}
 				q.inFlight--
 				q.stats.Failure++
@@ -565,6 +580,9 @@ func (q *Query[K, N, M]) onNodeResponse(node N, closer []N) {
 	}
 	switch st := ni.State.(type) {
 	case *StateNodeWaiting:
+		if st.AwaitingCapacity {
+			return
+		}
 		q.inFlight--
 		q.stats.Success++
 	case *StateNodeUnresponsive:
@@ -613,6 +631,9 @@ func (q *Query[K, N, M]) onNodeFailure(node N) {
 	}
 	switch st := ni.State.(type) {
 	case *StateNodeWaiting:
+		if st.AwaitingCapacity {
+			return
+		}
 		q.inFlight--
 		q.stats.Failure++
 	case *StateNodeUnresponsive:
@@ -632,6 +653,68 @@ func (q *Query[K, N, M]) onNodeFailure(node N) {
 	}
 
 	ni.State = &StateNodeFailed{}
+}
+
+// onRequestDropped processes a request to a node that the network dropped before sending it.
+// The node keeps its request slot and deadline. When capacityFree is true the node is asked
+// again straight away, otherwise it waits for [Query.capacityFreed].
+func (q *Query[K, N, M]) onRequestDropped(node N, capacityFree bool) {
+	ni, found := q.iter.Find(node.Key())
+	if !found {
+		return
+	}
+	st, ok := ni.State.(*StateNodeWaiting)
+	if !ok || st.AwaitingCapacity {
+		return
+	}
+	if capacityFree {
+		q.requeue(ni)
+		return
+	}
+	st.AwaitingCapacity = true
+	q.awaitingCapacity++
+}
+
+// capacityFreed returns the nodes waiting for network capacity to the set of nodes to be
+// asked, and reports whether any were returned. When anyNode is false only node is returned;
+// when it is true every waiting node is, since capacity shared by all nodes was freed.
+func (q *Query[K, N, M]) capacityFreed(node N, anyNode bool) bool {
+	if q.finished || q.awaitingCapacity == 0 {
+		return false
+	}
+
+	if !anyNode {
+		ni, found := q.iter.Find(node.Key())
+		if !found {
+			return false
+		}
+		st, ok := ni.State.(*StateNodeWaiting)
+		if !ok || !st.AwaitingCapacity {
+			return false
+		}
+		q.awaitingCapacity--
+		q.requeue(ni)
+		return true
+	}
+
+	for ni := range q.iter.All() {
+		if q.awaitingCapacity == 0 {
+			break
+		}
+		if st, ok := ni.State.(*StateNodeWaiting); ok && st.AwaitingCapacity {
+			q.awaitingCapacity--
+			q.requeue(ni)
+		}
+	}
+	return true
+}
+
+// requeue returns a node whose request was not sent to the set of nodes to be asked, releasing
+// its request slot and withdrawing the request from the stats.
+func (q *Query[K, N, M]) requeue(ni *NodeStatus[K, N]) {
+	ni.State = &StateNodeNotContacted{}
+	q.inFlight--
+	q.stats.Requests--
 }
 
 type QueryState interface {
@@ -718,11 +801,19 @@ type EventQueryNodeFailure[K kad.Key[K], N kad.NodeID[K]] struct {
 	Error  error // the error that caused the failure, if any
 }
 
+// EventQueryRequestDropped notifies a [Query] that a request to a node was dropped by the
+// network for lack of capacity and was never sent.
+type EventQueryRequestDropped[K kad.Key[K], N kad.NodeID[K]] struct {
+	NodeID       N    // the node the request was addressed to
+	CapacityFree bool // whether capacity for the node has been freed since the request was dropped
+}
+
 // EventQueryPoll is an event that signals a [Query] that it can perform housekeeping work.
 type EventQueryPoll struct{}
 
 // queryEvent() ensures that only events accepted by [Query] can be assigned to a [QueryEvent].
-func (*EventQueryCancel) queryEvent()             {}
-func (*EventQueryNodeResponse[K, N]) queryEvent() {}
-func (*EventQueryNodeFailure[K, N]) queryEvent()  {}
-func (*EventQueryPoll) queryEvent()               {}
+func (*EventQueryCancel) queryEvent()               {}
+func (*EventQueryNodeResponse[K, N]) queryEvent()   {}
+func (*EventQueryNodeFailure[K, N]) queryEvent()    {}
+func (*EventQueryRequestDropped[K, N]) queryEvent() {}
+func (*EventQueryPoll) queryEvent()                 {}

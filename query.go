@@ -2,8 +2,11 @@ package xorbie
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ipfs/go-libdht/kad"
+	"github.com/ipfs/go-libdht/kad/key"
 
 	"github.com/iand/xorbie/coordt"
 	"github.com/iand/xorbie/netsize"
@@ -171,6 +175,29 @@ type QueryBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struc
 
 	// readyTimer signals ready when the pool's next due time arrives.
 	readyTimer *readyTimer
+
+	// network reports whether a node has network capacity free, and arranges for the behaviour
+	// to be told through capacityFreed when it has not. It is set by a [Coordinator]; when nil,
+	// a node whose request was dropped waits until its request deadline.
+	network capacityWatcher[N]
+
+	// freedMu guards freed and freedAny, which are written by node handler goroutines.
+	freedMu sync.Mutex
+
+	// freed holds the nodes for which network capacity has been freed since the pool was last
+	// told, keyed by the hex form of each node's key.
+	freed map[string]N
+
+	// freedAny records that network capacity shared by all nodes has been freed since the pool
+	// was last told.
+	freedAny bool
+}
+
+// capacityWatcher is implemented by a [NetworkDispatcher].
+type capacityWatcher[N any] interface {
+	// awaitCapacity reports whether a request to node n would find capacity now, and when it
+	// would not arranges for the caller to be told when capacity is freed.
+	awaitCapacity(n N) bool
 }
 
 // NewQueryBehaviour initialises a new [QueryBehaviour], setting up the query
@@ -200,6 +227,7 @@ func NewQueryBehaviour[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](se
 		notifiers: make(map[coordt.ActivityID]*queryNotifier[K, N, M, *EventQueryFinished[K, N]]),
 		inbound:   newInboundQueue(cfg.QueueCapacity),
 		ready:     make(chan struct{}, 1),
+		freed:     make(map[string]N),
 	}
 
 	h.counterInboundDropped, err = cfg.Meter.Int64Counter(
@@ -276,6 +304,52 @@ func (p *QueryBehaviour[K, N, M]) wake() {
 	signalReady(p.ready)
 }
 
+// capacityFreed records that network capacity has been freed for node, or for every node when
+// anyNode is true, so that queries waiting for it ask again. It is called from node handler
+// goroutines and does not block.
+func (p *QueryBehaviour[K, N, M]) capacityFreed(node N, anyNode bool) {
+	p.freedMu.Lock()
+	if anyNode {
+		p.freedAny = true
+	} else {
+		p.freed[key.HexString(node.Key())] = node
+	}
+	p.freedMu.Unlock()
+
+	signalReady(p.ready)
+}
+
+// applyCapacityFreed passes the capacity freed since the last call on to the query pool.
+func (p *QueryBehaviour[K, N, M]) applyCapacityFreed() {
+	p.freedMu.Lock()
+	anyNode := p.freedAny
+	p.freedAny = false
+	var nodes []N
+	if !anyNode {
+		nodes = slices.Collect(maps.Values(p.freed))
+	}
+	clear(p.freed)
+	p.freedMu.Unlock()
+
+	if anyNode {
+		var none N
+		p.pool.CapacityFreed(none, true)
+		return
+	}
+	for _, n := range nodes {
+		p.pool.CapacityFreed(n, false)
+	}
+}
+
+// capacityFree reports whether a request to node n would find network capacity now. When it
+// would not, the network dispatcher calls capacityFreed once it has been freed.
+func (p *QueryBehaviour[K, N, M]) capacityFree(n N) bool {
+	if p.network == nil {
+		return false
+	}
+	return p.network.awaitCapacity(n)
+}
+
 func (p *QueryBehaviour[K, N, M]) stopReadyTimer() {
 	p.performMu.Lock()
 	defer p.performMu.Unlock()
@@ -308,6 +382,8 @@ func (p *QueryBehaviour[K, N, M]) Perform(ctx context.Context) (out BehaviourEve
 			w.paused = false
 		}
 	}
+
+	p.applyCapacityFreed()
 
 	// drain queued outbound events before starting new work.
 	ev, ok := p.nextPendingOutbound()
@@ -406,15 +482,7 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			CloserNodes: ev.CloserNodes,
 		}
 	case *EventGetCloserNodesFailure[K, N]:
-		// queue an event that will notify the routing behaviour of a failed node
-		p.cfg.Logger.Debug("node has no connectivity", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err), "source", "query")
-		p.queueNonConnectivityEvent(ev.To)
-
-		cmd = &query.EventPoolNodeFailure[K, N]{
-			NodeID:     ev.To,
-			ActivityID: ev.ActivityID,
-			Error:      ev.Err,
-		}
+		cmd = p.failureCommand(ev.ActivityID, ev.To, ev.Err)
 	case *EventSendMessageSuccess[K, N, M]:
 		p.queueAddNodesEvent(ev.CloserNodes)
 		waiter, ok := p.notifiers[ev.ActivityID]
@@ -436,21 +504,35 @@ func (p *QueryBehaviour[K, N, M]) performNextInbound(ctx context.Context) (Behav
 			CloserNodes: ev.CloserNodes,
 		}
 	case *EventSendMessageFailure[K, N, M]:
-		// queue an event that will notify the routing behaviour of a failed node
-		p.cfg.Logger.Debug("node has no connectivity", logAttrActivityID(ev.ActivityID), logAttrNodeID(ev.To), logAttrError(ev.Err), "source", "query")
-		p.queueNonConnectivityEvent(ev.To)
-
-		cmd = &query.EventPoolNodeFailure[K, N]{
-			NodeID:     ev.To,
-			ActivityID: ev.ActivityID,
-			Error:      ev.Err,
-		}
+		cmd = p.failureCommand(ev.ActivityID, ev.To, ev.Err)
 	default:
 		panic(fmt.Sprintf("unexpected dht event: %T", ev))
 	}
 
 	// attempt to advance the query pool
 	return p.advancePool(pev.Ctx, time.Now(), cmd)
+}
+
+// failureCommand returns the pool event for a request to node that failed with err. A request
+// the network dropped for lack of capacity was never sent, so the node waits for capacity and
+// routing is not told. Any other failure is reported to routing as a node without connectivity.
+func (p *QueryBehaviour[K, N, M]) failureCommand(activityID coordt.ActivityID, node N, err error) query.PoolEvent {
+	if errors.Is(err, ErrRequestDropped) {
+		p.cfg.Logger.Debug("request dropped", logAttrActivityID(activityID), logAttrNodeID(node), "source", "query")
+		return &query.EventPoolRequestDropped[K, N]{
+			ActivityID:   activityID,
+			NodeID:       node,
+			CapacityFree: p.capacityFree(node),
+		}
+	}
+
+	p.cfg.Logger.Debug("node has no connectivity", logAttrActivityID(activityID), logAttrNodeID(node), logAttrError(err), "source", "query")
+	p.queueNonConnectivityEvent(node)
+	return &query.EventPoolNodeFailure[K, N]{
+		NodeID:     node,
+		ActivityID: activityID,
+		Error:      err,
+	}
 }
 
 // updateReadyStatus signals whether the behaviour has further work to do. It is

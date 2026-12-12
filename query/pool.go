@@ -168,6 +168,17 @@ func (p *Pool[K, N, M]) Advance(ctx context.Context, now time.Time, ev PoolEvent
 			}
 			eventActivityID = qry.id
 		}
+	case *EventPoolRequestDropped[K, N]:
+		if qry, ok := p.queryIndex[tev.ActivityID]; ok {
+			state, terminal := p.advanceQuery(ctx, now, qry, &EventQueryRequestDropped[K, N]{
+				NodeID:       tev.NodeID,
+				CapacityFree: tev.CapacityFree,
+			})
+			if terminal {
+				return state
+			}
+			eventActivityID = qry.id
+		}
 	case *EventPoolPoll:
 		// no event to process
 	default:
@@ -298,6 +309,17 @@ func (p *Pool[K, N, M]) Resume(activityID coordt.ActivityID) bool {
 	qry.paused = false
 	qry.waiting = false
 	return true
+}
+
+// CapacityFreed tells every query that network capacity has been freed, so that the queries
+// whose requests were dropped ask those nodes again on a later advance. When anyNode is false the
+// capacity was freed for node alone; when it is true it was freed for every node.
+func (p *Pool[K, N, M]) CapacityFreed(node N, anyNode bool) {
+	for _, qry := range p.queries {
+		if qry.capacityFreed(node, anyNode) {
+			qry.waiting = false
+		}
+	}
 }
 
 func (p *Pool[K, N, M]) removeQuery(activityID coordt.ActivityID) {
@@ -471,6 +493,14 @@ type EventPoolNodeResponse[K kad.Key[K], N kad.NodeID[K]] struct {
 	CloserNodes []N               // the closer nodes sent by the node
 }
 
+// EventPoolRequestDropped notifies a [Pool] that a query's request to a node was dropped by the
+// network for lack of capacity and was never sent.
+type EventPoolRequestDropped[K kad.Key[K], N kad.NodeID[K]] struct {
+	ActivityID   coordt.ActivityID // the id of the query that made the request
+	NodeID       N                 // the node the request was addressed to
+	CapacityFree bool              // whether capacity for the node has been freed since the request was dropped
+}
+
 // EventPoolNodeFailure notifies a [Pool] that an attempt to contact a node has failed.
 type EventPoolNodeFailure[K kad.Key[K], N kad.NodeID[K]] struct {
 	ActivityID coordt.ActivityID // the id of the query that sent the message
@@ -487,4 +517,5 @@ func (*EventPoolAddFindCloserQuery[K, N]) poolEvent() {}
 func (*EventPoolStopQuery) poolEvent()                {}
 func (*EventPoolNodeResponse[K, N]) poolEvent()       {}
 func (*EventPoolNodeFailure[K, N]) poolEvent()        {}
+func (*EventPoolRequestDropped[K, N]) poolEvent()     {}
 func (*EventPoolPoll) poolEvent()                     {}
