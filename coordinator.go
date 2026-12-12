@@ -26,13 +26,25 @@ import (
 // ErrClosed is returned by an operation on a closed coordinator.
 var ErrClosed = errors.New("coordinator closed")
 
+// ErrAlreadyStarted is returned by [Coordinator.Start] when the coordinator has already been
+// started.
+var ErrAlreadyStarted = errors.New("coordinator already started")
+
 // A Coordinator coordinates the state machines that comprise a Kademlia DHT
 type Coordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]] struct {
 	// self is the node id of the system the dht is running on
 	self N
 
-	// cancel is used to cancel all running goroutines when the coordinator is cleaning up
-	cancel context.CancelFunc
+	// loopCtx is the context the event loop runs with, cancelled by cancel when the
+	// coordinator closes.
+	loopCtx context.Context
+	cancel  context.CancelFunc
+
+	// lifecycleMu guards started and closing, so that Start and Close agree on whether the
+	// event loop runs.
+	lifecycleMu sync.Mutex
+	started     bool
+	closing     bool
 
 	// done will be closed when the coordinator's eventLoop exits. Block-read
 	// from this channel to wait until resources of this coordinator were
@@ -244,8 +256,10 @@ func DefaultCoordinatorConfig[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K,
 	return cfg
 }
 
-// NewCoordinator creates a [Coordinator], starts its event loop and returns it.
-// The routing table rt must be safe for concurrent use, as [routing.RoutingTableCpl] describes.
+// NewCoordinator creates a [Coordinator] and returns it without starting it. The coordinator
+// does no work until [Coordinator.Start] is called, so a [RoutingNotifier] set before then
+// receives every notification. The routing table rt must be safe for concurrent use, as
+// [routing.RoutingTableCpl] describes.
 func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	self N,
 	rtr coordt.Router[K, N, M],
@@ -341,16 +355,17 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 	ctx, cancel := context.WithCancel(context.Background())
 
 	d := &Coordinator[K, N, M]{
-		self:   self,
-		tele:   tele,
-		cfg:    *cfg,
-		rtr:    rtr,
-		rt:     rt,
-		nse:    nse,
-		gauges: gauges,
-		cancel: cancel,
-		done:   make(chan struct{}),
-		closed: make(chan struct{}),
+		self:    self,
+		tele:    tele,
+		cfg:     *cfg,
+		rtr:     rtr,
+		rt:      rt,
+		nse:     nse,
+		gauges:  gauges,
+		loopCtx: ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		closed:  make(chan struct{}),
 
 		networkDispatcher: networkDispatcher,
 		routingBehaviour:  routingBehaviour,
@@ -360,15 +375,37 @@ func NewCoordinator[K kad.Key[K], N kad.NodeID[K], M coordt.Message[K, N]](
 		routingNotifier: nullRoutingNotifier{},
 	}
 
-	go d.eventLoop(ctx)
-
 	return d, nil
 }
 
+// Start starts the coordinator's event loop. Operations called before Start wait until it is
+// called. Start returns [ErrAlreadyStarted] if the coordinator has been started and [ErrClosed]
+// if it has been closed.
+func (c *Coordinator[K, N, M]) Start() error {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.closing {
+		return ErrClosed
+	}
+	if c.started {
+		return ErrAlreadyStarted
+	}
+	c.started = true
+	go c.eventLoop(c.loopCtx)
+	return nil
+}
+
 // Close cleans up all resources associated with this Coordinator and may be called more than
-// once.
+// once, whether or not the coordinator was started.
 func (c *Coordinator[K, N, M]) Close() error {
 	c.closeOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.closing = true
+		if !c.started {
+			close(c.done)
+		}
+		c.lifecycleMu.Unlock()
+
 		c.stopEventLoop()
 
 		if err := c.gauges.Unregister(); err != nil {

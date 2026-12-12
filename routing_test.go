@@ -1189,10 +1189,9 @@ func TestRoutingProbeResponseSurvivesNotificationFlood(t *testing.T) {
 		cfg.Routing.ProbeCheckInterval = 2 * time.Second
 		cfg.Routing.ConnectivityCheckTimeout = 2 * time.Second
 
-		// the event loop is stopped so the test drives the routing behaviour itself
+		// the coordinator is not started so the test drives the routing behaviour itself
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
-		c.stopEventLoop()
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		rb := c.routingBehaviour.(*RoutingBehaviour[tiny.Key, tiny.Node])

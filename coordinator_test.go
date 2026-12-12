@@ -219,6 +219,7 @@ func TestExhaustiveQuery(t *testing.T) {
 		c, err := NewCoordinator(self, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		target := nodes[3].NodeID.Key()
 
@@ -256,6 +257,7 @@ func TestQueryReturnsClosestNodes(t *testing.T) {
 		c, err := NewCoordinator(self, nodes[0].Router, nodes[0].RoutingTable, DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
 			return nil
@@ -281,6 +283,7 @@ func TestQueryClosestWithNilQueryFunc(t *testing.T) {
 		c, err := NewCoordinator(self, nodes[0].Router, nodes[0].RoutingTable, DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		closest, stats, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, &QueryOptions{NumResults: 20})
 		require.NoError(t, err)
@@ -302,6 +305,7 @@ func TestQueryMessageWithNilQueryFunc(t *testing.T) {
 		c, err := NewCoordinator(self, nodes[0].Router, nodes[0].RoutingTable, DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]())
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		msg := tiny.Message{Content: "find this", TargetKey: nodes[3].NodeID.Key()}
 		closest, stats, err := c.QueryMessage(ctx, msg, nil, &QueryOptions{NumResults: 20})
@@ -330,6 +334,7 @@ func TestRoutingUpdatedEventEmittedForCloserNodes(t *testing.T) {
 
 		rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 		c.SetRoutingNotifier(rn)
+		require.NoError(t, c.Start())
 
 		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
 			return nil
@@ -382,8 +387,8 @@ func TestBootstrap(t *testing.T) {
 		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
 		ccfg.Routing.BootstrapPeers = []tiny.Node{nodes[1].NodeID}
 
-		// the routing table starts with one node, which would start a bootstrap as soon as the
-		// event loop runs and send its routing updates before the notifier below is set
+		// the routing table starts with one node, which would start a bootstrap on its own;
+		// this test covers the bootstrap started by the Bootstrap call below
 		ccfg.Routing.BootstrapMinimumPopulation = 0
 
 		self := nodes[0].NodeID
@@ -391,11 +396,9 @@ func TestBootstrap(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, d.Close()) })
 
-		// let the event loop do any work it starts on its own before the notifier is set
-		synctest.Wait()
-
 		rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 		d.SetRoutingNotifier(rn)
+		require.NoError(t, d.Start())
 
 		err = d.Bootstrap(ctx)
 		require.NoError(t, err)
@@ -430,6 +433,121 @@ func TestBootstrap(t *testing.T) {
 	})
 }
 
+// TestCoordinatorStart checks that a coordinator does no work until Start is called, and that
+// Start and Close may be called in any order.
+func TestCoordinatorStart(t *testing.T) {
+	// newCoordinator returns a coordinator for the first of four nodes in a chain, whose
+	// routing table holds one node, so it bootstraps on its own once started
+	newCoordinator := func(t *testing.T, rtr coordt.Router[tiny.Key, tiny.Node, tiny.Message]) (*Coordinator[tiny.Key, tiny.Node, tiny.Message], []*testPeer) {
+		_, nodes, err := linearTopology(4)
+		require.NoError(t, err)
+
+		ccfg := DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]()
+		ccfg.Routing.BootstrapPeers = []tiny.Node{nodes[1].NodeID}
+		if rtr == nil {
+			rtr = nodes[0].Router
+		}
+		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		return c, nodes
+	}
+
+	t.Run("notifier set before start receives every update", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, nil)
+
+			rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
+			c.SetRoutingNotifier(rn)
+			require.NoError(t, c.Start())
+			synctest.Wait()
+
+			_, err := rn.ExpectRoutingUpdated(ctx, nodes[2].NodeID)
+			require.NoError(t, err)
+			_, err = rn.ExpectRoutingUpdated(ctx, nodes[3].NodeID)
+			require.NoError(t, err)
+		})
+	})
+
+	t.Run("no work before start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rtr := &silentRouter{}
+			newCoordinator(t, rtr)
+
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			require.Empty(t, rtr.contacts())
+		})
+	})
+
+	t.Run("query called before start completes after start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, nil)
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, &QueryOptions{NumResults: 2})
+				done <- err
+			}()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("query finished before start: %v", err)
+			default:
+			}
+
+			require.NoError(t, c.Start())
+			require.NoError(t, <-done)
+		})
+	})
+
+	t.Run("second start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, nil)
+
+			require.NoError(t, c.Start())
+			require.ErrorIs(t, c.Start(), ErrAlreadyStarted)
+
+			_, _, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, &QueryOptions{NumResults: 2})
+			require.NoError(t, err)
+		})
+	})
+
+	t.Run("close without start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := kadtest.CtxBubble(t)
+			c, nodes := newCoordinator(t, nil)
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := c.QueryClosest(ctx, nodes[3].NodeID.Key(), nil, nil)
+				done <- err
+			}()
+			synctest.Wait()
+
+			require.NoError(t, c.Close())
+			require.ErrorIs(t, <-done, ErrClosed)
+		})
+	})
+
+	t.Run("start after close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rtr := &silentRouter{}
+			c, _ := newCoordinator(t, rtr)
+
+			require.NoError(t, c.Close())
+			require.ErrorIs(t, c.Start(), ErrClosed)
+
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			require.Empty(t, rtr.contacts())
+		})
+	})
+}
+
 func TestIncludeNode(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := kadtest.CtxBubble(t)
@@ -448,6 +566,7 @@ func TestIncludeNode(t *testing.T) {
 
 		rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 		d.SetRoutingNotifier(rn)
+		require.NoError(t, d.Start())
 
 		// the routing table should not contain the node yet
 		require.False(t, d.IsRoutable(ctx, candidate))
@@ -521,6 +640,7 @@ func TestCoordinatorTimesOutIdleQuery(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
 			return nil
@@ -588,6 +708,7 @@ func TestCoordinatorCancelledQueryFreesItsSlot(t *testing.T) {
 				c, err := NewCoordinator(nodes[0].NodeID, rtr, rt, ccfg)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.NoError(t, c.Start())
 
 				// the first query sends its one request and waits on it
 				firstCtx, cancelFirst := context.WithCancel(ctx)
@@ -621,6 +742,7 @@ func TestCoordinatorCloseWaitsForRequests(t *testing.T) {
 		rtr := newSlowExitRouter()
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
 		require.NoError(t, err)
+		require.NoError(t, c.Start())
 
 		errc := make(chan error, 1)
 		go func() {
@@ -669,6 +791,7 @@ func TestCoordinatorCloseEndsRunningOperations(t *testing.T) {
 
 				c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
 				require.NoError(t, err)
+				require.NoError(t, c.Start())
 
 				// the operation sends its request and waits on a node that never answers
 				errc := make(chan error, 1)
@@ -692,6 +815,7 @@ func TestCoordinatorOperationsAfterClose(t *testing.T) {
 
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
 		require.NoError(t, err)
+		require.NoError(t, c.Start())
 		require.NoError(t, c.Close())
 
 		// closing again is harmless
@@ -732,6 +856,7 @@ func TestCoordinatorCancelledPublishFreesItsSlot(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		msg := tiny.Message{Content: "store this", TargetKey: nodes[4].NodeID.Key()}
 
@@ -784,6 +909,7 @@ func TestCoordinatorPublishPoolConcurrency(t *testing.T) {
 				c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.NoError(t, c.Start())
 
 				// four publishes, each to a different node that never answers
 				msg := tiny.Message{Content: "store this", TargetKey: nodes[4].NodeID.Key()}
@@ -819,6 +945,7 @@ func TestCoordinatorPublishFollowUpRequestConcurrency(t *testing.T) {
 				c, err := NewCoordinator(self, rtr, rt, ccfg)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.NoError(t, c.Start())
 
 				// the lookup starts from the four nodes in the table, none of which answers
 				msg := tiny.Message{Content: "store this", TargetKey: tiny.Key(8)}
@@ -867,6 +994,7 @@ func TestCoordinatorQueryRequestConcurrency(t *testing.T) {
 				c, err := NewCoordinator(self, rtr, rt, ccfg)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.NoError(t, c.Start())
 
 				// none of the eight nodes in the table answers, so every request the query may
 				// send at once stays awaiting a response
@@ -915,6 +1043,7 @@ func TestCoordinatorQueryOptionsNegative(t *testing.T) {
 				c, err := NewCoordinator(self, rtr, rt, DefaultCoordinatorConfig[tiny.Key, tiny.Node, tiny.Message]())
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, c.Close()) })
+				require.NoError(t, c.Start())
 
 				target := tiny.Key(16)
 				if tc.message {
@@ -950,6 +1079,7 @@ func TestCoordinatorExploresOnSchedule(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// no query or bootstrap is started, so any request the router sees must come from
 		// an explore of the routing table
@@ -987,6 +1117,7 @@ func TestCoordinatorBootstrapTimesOut(t *testing.T) {
 
 		rn := NewBufferedRoutingNotifier[tiny.Key, tiny.Node]()
 		c.SetRoutingNotifier(rn)
+		require.NoError(t, c.Start())
 
 		err = c.Bootstrap(ctx)
 		require.NoError(t, err)
@@ -1014,6 +1145,7 @@ func TestCoordinatorBootstrapsWhenRoutingTableEmpty(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, rt, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// nothing asks for a bootstrap, the empty routing table is the only prompt
 		synctest.Wait()
@@ -1104,6 +1236,7 @@ func TestCoordinatorContinuesWhenPeerStalls(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, rt, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
 			return nil
@@ -1161,6 +1294,7 @@ func TestCoordinatorQueryWaitsForDroppedRequest(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// occupy the target's only slot so the query's request to it is dropped
 		c.networkDispatcher.Notify(ctx, &EventOutboundGetCloserNodes[tiny.Key, tiny.Node]{
@@ -1216,6 +1350,7 @@ func TestCoordinatorPublishOptimisticNeedsAnEstimate(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// nothing has been looked up, so the estimator has nothing to work from
 		_, err = c.NetworkSize()
@@ -1243,6 +1378,7 @@ func TestCoordinatorPublishOptimisticOnceAnEstimateExists(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// each rank needs more than one observation before the estimator will report anything,
 		// so several lookups are run to warm it
@@ -1284,6 +1420,7 @@ func TestCoordinatorPublishFallsBackWithoutEstimate(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		// nothing has been looked up, so the estimator has nothing to work from
 		_, err = c.NetworkSize()
@@ -1317,6 +1454,7 @@ func TestCoordinatorPublishUsesOptimisticWithEstimate(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qfn := func(ctx context.Context, id tiny.Node, msg tiny.Message, stats coordt.QueryStats) error {
 			return nil
@@ -1353,6 +1491,7 @@ func TestCoordinatorPublishFollowUpReportsBothPhases(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, ccfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
 		stats, err := c.PublishFollowUp(ctx, msg)
@@ -1378,6 +1517,7 @@ func TestCoordinatorPublishStaticReportsNoLookup(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
 		stats, err := c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID}, 2)
@@ -1406,6 +1546,7 @@ func TestCoordinatorPublishStaticNilVerifyResponse(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		msg := tiny.Message{Content: "store this", TargetKey: nodes[3].NodeID.Key()}
 		stats, err := c.PublishStatic(ctx, msg, []tiny.Node{nodes[1].NodeID, nodes[2].NodeID}, 2)
@@ -1502,6 +1643,7 @@ func TestCoordinatorRegionSurveyTriggersPublish(t *testing.T) {
 	c, err := NewCoordinator(self, rtr, nodes[0].RoutingTable, ccfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	require.NoError(t, c.Start())
 
 	// the survey of the single region finishes and its region publish stores every provided key
 	require.Eventually(t, func() bool {
@@ -1558,6 +1700,7 @@ func TestCoordinatorReplicationFactorDrivesLookups(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 		return c, nodes
 	}
 

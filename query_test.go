@@ -572,11 +572,10 @@ func TestQueryTimeoutUnblocksWaitForQuery(t *testing.T) {
 		// nodes to contact rather than by running out of time
 		cfg.Query.RequestTimeout = time.Hour
 
-		// the event loop is stopped immediately so the test drives the query behaviour
-		// itself rather than racing the event loop
+		// the coordinator is not started so the test drives the query behaviour itself
+		// rather than racing the event loop
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
-		c.stopEventLoop()
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 		waiter := NewQueryWaiter[tiny.Key, tiny.Node, tiny.Message](5)
@@ -626,10 +625,9 @@ func TestQueryDeadlockRegression(t *testing.T) {
 	// it would be better to just work with the queryBehaviour in this test.
 	// However, we want to test as many parts as possible and waitForQuery
 	// is defined on the coordinator. Therefore, we instantiate a coordinator
-	// and stop its event loop immediately to control state machine progression.
+	// and do not start it, to control state machine progression.
 	c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, nil)
 	require.NoError(t, err)
-	c.stopEventLoop()
 	t.Cleanup(func() { require.NoError(t, c.Close()) })
 
 	// define a function that produces success messages
@@ -990,6 +988,7 @@ func TestQueryBacklogReleasedWhenCallerGoes(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qb := c.queryBehaviour.(*QueryBehaviour[tiny.Key, tiny.Node, tiny.Message])
 		held := func() int {
@@ -1049,6 +1048,7 @@ func TestQuerySlowCallerPausesQuery(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, rtr, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		qb := c.queryBehaviour.(*QueryBehaviour[tiny.Key, tiny.Node, tiny.Message])
 		backlog := func() (int, bool) {
@@ -1148,6 +1148,7 @@ func TestQueryClosestHonoursNumResults(t *testing.T) {
 		c, err := NewCoordinator(nodes[0].NodeID, nodes[0].Router, nodes[0].RoutingTable, cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		require.NoError(t, c.Start())
 
 		const numResults = 5
 		closest, stats, err := c.QueryClosest(ctx, nodes[29].NodeID.Key(), nil, &QueryOptions{NumResults: numResults})

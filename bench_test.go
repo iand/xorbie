@@ -232,6 +232,9 @@ func (net *benchNetwork) coordinator(b *testing.B, mp metric.MeterProvider, tp t
 		b.Fatalf("new coordinator: %v", err)
 	}
 	b.Cleanup(func() { _ = c.Close() })
+	if err := c.Start(); err != nil {
+		b.Fatalf("start coordinator: %v", err)
+	}
 	return c
 }
 
